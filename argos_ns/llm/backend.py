@@ -406,13 +406,23 @@ class LocalLLMBackend:
         top_k: int,
     ) -> Tuple[str, str]:
         lines = []
+        compact = len(candidates) > 30
         for idx, m in enumerate(candidates, start=1):
-            plot_snip = m.plot[:180] + ("..." if len(m.plot) > 180 else "")
-            lines.append(
-                f"{idx}. [ID={m.movie_id}] {m.display_title} | Genres: {', '.join(m.genres)} "
-                f"| Rated: {m.rated or 'N/A'} | IMDb: {m.imdb_rating or 'N/A'} "
-                f"| Dir: {', '.join(m.directors[:2])} | Cast: {', '.join(m.actors[:3])} | Plot: {plot_snip}"
-            )
+            if compact:
+                # Wide-window compact format: fits 100 verified KG candidates in ~1,700 tokens!
+                dir_s = m.directors[0] if m.directors else "-"
+                rat_s = f"{m.imdb_rating:.1f}" if m.imdb_rating else "-"
+                lines.append(
+                    f"{idx}. [ID={m.movie_id}] {m.display_title} | {', '.join(m.genres[:3])} "
+                    f"| Dir:{dir_s} | IMDb:{rat_s}"
+                )
+            else:
+                plot_snip = m.plot[:180] + ("..." if len(m.plot) > 180 else "")
+                lines.append(
+                    f"{idx}. [ID={m.movie_id}] {m.display_title} | Genres: {', '.join(m.genres)} "
+                    f"| Rated: {m.rated or 'N/A'} | IMDb: {m.imdb_rating or 'N/A'} "
+                    f"| Dir: {', '.join(m.directors[:2])} | Cast: {', '.join(m.actors[:3])} | Plot: {plot_snip}"
+                )
         sys_p = RERANKER_SYSTEM_PROMPT.replace("{top_k}", str(top_k))
         usr_p = (
             RERANKER_USER_PROMPT.replace("{conversation}", conversation[-1800:])
@@ -434,12 +444,12 @@ class LocalLLMBackend:
         conversation: str,
         user_preferences: str,
         candidates: Sequence[MovieNode],
-        top_k: int = 20,
+        top_k: int = 50,
         temperature: Optional[float] = None,
         seed: Optional[int] = None,
     ) -> List[str]:
         sys_p, usr_p = self._build_rerank_prompt(conversation, user_preferences, candidates, top_k)
-        raw = self.generate_text(sys_p, usr_p, max_new_tokens=512, temperature=temperature, seed=seed)
+        raw = self.generate_text(sys_p, usr_p, max_new_tokens=640, temperature=temperature, seed=seed)
         return self._parse_rerank_raw(raw, candidates)
 
     def rerank_shortlist_batch(
@@ -449,7 +459,7 @@ class LocalLLMBackend:
         seed: Optional[int] = None,
     ) -> Tuple[List[List[str]], List[Dict[str, Any]]]:
         prompts = [self._build_rerank_prompt(conv, pref, cands, tk) for conv, pref, cands, tk in items]
-        raws, usages = self.generate_batch(prompts, max_new_tokens=512, temperature=temperature, seed=seed)
+        raws, usages = self.generate_batch(prompts, max_new_tokens=640, temperature=temperature, seed=seed)
         return [self._parse_rerank_raw(r, item[2]) for r, item in zip(raws, items)], usages
 
     @staticmethod

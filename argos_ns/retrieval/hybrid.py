@@ -153,8 +153,11 @@ class HybridRetriever:
         liked_movies: Sequence[str],
         llm_weights: Optional[Dict[str, float]] = None,
         exclude_ids: Optional[Sequence[str]] = None,
+        seen_ids: Optional[Sequence[str]] = None,
+        dialog_text: str = "",
         use_multi_query: bool = True,
         enable_collab: bool = True,
+        enable_dialogue_knn: bool = True,
         parametric_candidates: Sequence[str] = (),
         enable_parametric: bool = True,
         pool_size: Optional[int] = None,
@@ -163,6 +166,8 @@ class HybridRetriever:
         n_stream = self.n_per_stream
         out_pool = pool_size if pool_size is not None else self.pool_size
         excl = set(exclude_ids or ())
+        seen_set = set(seen_ids or ())
+        par_excl = excl | seen_set
 
         # 1. Semantic stream (Multi-query or single query for ablation)
         eff_queries = list(semantic_queries) if use_multi_query else list(semantic_queries[:1])
@@ -172,21 +177,28 @@ class HybridRetriever:
         active_sym = constraints.active_symbolic()
         con_list, con_exact_cnt = self._retrieve_structured_kg(active_sym, top_k=n_stream)
 
-        # 3. Collaborative stream (Directed CF + KG 2-hop creator expansion + symmetric PPMI)
+        # 3. Collaborative stream (Dialogue-kNN + Directed CF + KG 2-hop + symmetric PPMI)
         col_list = (
-            self.collaborative.retrieve(liked_movies, top_k=n_stream, exclude_seeds=True)
-            if enable_collab and liked_movies
+            self.collaborative.retrieve(
+                liked_movies,
+                top_k=n_stream,
+                exclude_seeds=True,
+                dialog_text=dialog_text,
+                exclude_ids=list(par_excl),
+                enable_dialogue_knn=enable_dialogue_knn,
+            )
+            if enable_collab and (liked_movies or (enable_dialogue_knn and dialog_text))
             else []
         )
 
-        # 4. KG-Grounded Parametric World-Knowledge stream (zero extra LLM calls, 0% OOC)
+        # 4. KG-Grounded Parametric World-Knowledge stream (zero extra LLM calls, 0% OOC, unseen only)
         par_list = (
-            self._ground_parametric_candidates(parametric_candidates, excl)
+            self._ground_parametric_candidates(parametric_candidates, par_excl)
             if enable_parametric and parametric_candidates
             else []
         )
 
-        # Filter explicitly excluded IDs (e.g., already seen/rejected movies)
+        # Filter explicitly excluded IDs (e.g., rejected/disliked movies)
         if excl:
             sem_list = [(m, s) for m, s in sem_list if m not in excl]
             con_list = [(m, s) for m, s in con_list if m not in excl]
@@ -210,7 +222,7 @@ class HybridRetriever:
         weights = self.router.predict_weights(
             signals=signals,
             num_symbolic_constraints=len(active_sym),
-            num_seed_movies=len(liked_movies),
+            num_seed_movies=max(len(liked_movies), 1 if (enable_dialogue_knn and col_list) else 0),
             num_semantic_queries=len(eff_queries),
             num_parametric=len(par_list),
             llm_weights=llm_weights,
@@ -222,14 +234,15 @@ class HybridRetriever:
             w = weights[s]
             if w <= 1e-9:
                 continue
-            # Use tighter k=20 for high-precision grounded parametric stream so top LLM hits stay crisp
-            rk = 20 if s == "par" else self.rrf_k
+            rk = 25 if s in ("par", "col") else self.rrf_k
             for rank, (mid, _) in enumerate(stream_lists[s], start=1):
                 wrrf_scores[mid] += w / (rk + rank)
 
+        # Demote already-mentioned/seen movies behind unseen candidates (prevents 38% seen-movie pollution!)
         ranked_ids = sorted(
             wrrf_scores.keys(),
             key=lambda mid: (
+                1 if mid in seen_set else 0,
                 -wrrf_scores[mid],
                 -(self.kg.movies[mid].imdb_rating or 0.0),
                 -self.kg.movies[mid].imdb_votes,

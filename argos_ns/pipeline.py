@@ -45,13 +45,14 @@ class PipelineConfig:
     router_mode: str = "qpp_zeroshot"       # fixed | llm | qpp_zeroshot | qpp_calibrated
     use_multi_query: bool = True
     enable_collab: bool = True
+    enable_dialogue_knn: bool = True        # Conversation-level train-only Dialogue-kNN CF
     enable_parametric: bool = True          # KG-grounded parametric world-knowledge stream
     verifier_mode: str = "neuro_symbolic"   # none | pure_llm | symbolic_only | neuro_symbolic
     relaxation_mode: str = "exact_bnb"      # none | pure_llm | static_macs | exact_bnb
     reranker_mode: str = "decoupled"        # none | stage1_only | llm_only | decoupled
     min_valid_tau: int = 3
-    n_per_stream: int = 100
-    pool_size: int = 200
+    n_per_stream: int = 150
+    pool_size: int = 300
     top_k: int = 50
     matched_compute_n: int = 1              # >1 enables Best-of-N self-consistency baseline
 
@@ -61,6 +62,7 @@ class PipelineConfig:
             "router_mode": self.router_mode,
             "use_multi_query": self.use_multi_query,
             "enable_collab": self.enable_collab,
+            "enable_dialogue_knn": self.enable_dialogue_knn,
             "enable_parametric": self.enable_parametric,
             "verifier_mode": self.verifier_mode,
             "relaxation_mode": self.relaxation_mode,
@@ -80,6 +82,7 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         router_mode="qpp_zeroshot",
         use_multi_query=True,
         enable_collab=True,
+        enable_dialogue_knn=True,
         enable_parametric=True,
         verifier_mode="neuro_symbolic",
         relaxation_mode="exact_bnb",
@@ -90,6 +93,7 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         router_mode="qpp_calibrated",
         use_multi_query=True,
         enable_collab=True,
+        enable_dialogue_knn=True,
         enable_parametric=True,
         verifier_mode="neuro_symbolic",
         relaxation_mode="exact_bnb",
@@ -100,6 +104,7 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         router_mode="fixed",
         use_multi_query=False,
         enable_collab=True,
+        enable_dialogue_knn=False,
         enable_parametric=False,
         verifier_mode="none",
         relaxation_mode="none",
@@ -110,6 +115,7 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         router_mode="fixed",
         use_multi_query=False,
         enable_collab=True,
+        enable_dialogue_knn=False,
         enable_parametric=False,
         verifier_mode="none",
         relaxation_mode="none",
@@ -121,6 +127,7 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         router_mode="llm",
         use_multi_query=True,
         enable_collab=True,
+        enable_dialogue_knn=False,
         enable_parametric=False,
         verifier_mode="pure_llm",
         relaxation_mode="pure_llm",
@@ -131,12 +138,17 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         router_mode="fixed",
         use_multi_query=False,
         enable_collab=True,
+        enable_dialogue_knn=False,
         enable_parametric=False,
         verifier_mode="symbolic_only",
         relaxation_mode="static_macs",
         reranker_mode="decoupled",
     ),
     # Leave-one-out Ablations
+    "ablation_no_dialogue_knn": PipelineConfig(
+        name="ablation_no_dialogue_knn",
+        enable_dialogue_knn=False,
+    ),
     "ablation_no_parametric": PipelineConfig(
         name="ablation_no_parametric",
         enable_parametric=False,
@@ -371,6 +383,15 @@ class ARGOSNSPipeline:
                 if mids and mids[0] not in excl_ids:
                     liked_movies.append(cleaned)
 
+        # Track already-mentioned movies so standard CRS recommends UNSEEN movies first
+        # (unless the final recommender turn explicitly asks about a movie the seeker just watched)
+        seen_ids: Set[str] = set()
+        last_line = conversation.splitlines()[-1] if conversation.splitlines() else ""
+        asking_about_seen = bool(re.search(r"(?:how did you like|did you like|thought of)\s+[\"'`]*[\[@]suggested_movie", last_line, re.I))
+        if explicit_constraints is None and not asking_about_seen:
+            for lm in liked_movies:
+                seen_ids.update(self.kg.resolve_title(lm)[:1])
+
         # ------------------------------------------------------------------
         # Stage 2 & 3: Parallel Multi-Stream Hybrid Retrieval + Dynamic WRRF
         # ------------------------------------------------------------------
@@ -380,8 +401,11 @@ class ARGOSNSPipeline:
             liked_movies=liked_movies,
             llm_weights=profile.llm_weights,
             exclude_ids=list(excl_ids),
+            seen_ids=list(seen_ids),
+            dialog_text=conversation,
             use_multi_query=self.config.use_multi_query,
             enable_collab=self.config.enable_collab,
+            enable_dialogue_knn=self.config.enable_dialogue_knn,
             parametric_candidates=profile.parametric_candidates,
             enable_parametric=self.config.enable_parametric,
             pool_size=self.config.pool_size,
@@ -669,14 +693,24 @@ class ARGOSNSPipeline:
                     if mids and mids[0] not in excl_ids:
                         liked_movies.append(cleaned)
 
+            seen_ids: Set[str] = set()
+            last_line = conv_str.splitlines()[-1] if conv_str.splitlines() else ""
+            asking_about_seen = bool(re.search(r"(?:how did you like|did you like|thought of)\s+[\"'`]*[\[@]suggested_movie", last_line, re.I))
+            if explicit_cs is None and not asking_about_seen:
+                for lm in liked_movies:
+                    seen_ids.update(self.kg.resolve_title(lm)[:1])
+
             ret_out = self.retriever.retrieve(
                 semantic_queries=prof.semantic_queries or [prof.user_preferences],
                 constraints=active_cs,
                 liked_movies=liked_movies,
                 llm_weights=prof.llm_weights,
                 exclude_ids=list(excl_ids),
+                seen_ids=list(seen_ids),
+                dialog_text=conv_str,
                 use_multi_query=self.config.use_multi_query,
                 enable_collab=self.config.enable_collab,
+                enable_dialogue_knn=self.config.enable_dialogue_knn,
                 parametric_candidates=prof.parametric_candidates,
                 enable_parametric=self.config.enable_parametric,
                 pool_size=self.config.pool_size,
@@ -900,8 +934,9 @@ class ARGOSNSPipeline:
                     final_ids_list[i] = kept[:k_out]
                 else:
                     shortlist_nodes = [self.kg.movies[mid] for mid in kept[: self.reranker.stage2_window]]
+                    req_k = min(len(shortlist_nodes), max(k_out, self.reranker.stage2_output_k))
                     s2_idx.append(i)
-                    s2_payloads.append((str(items[i]["conversation"]), prof.user_preferences, shortlist_nodes, len(shortlist_nodes)))
+                    s2_payloads.append((str(items[i]["conversation"]), prof.user_preferences, shortlist_nodes, req_k))
 
         s2_ms_list: List[float] = [0.0] * n
         if s2_payloads:

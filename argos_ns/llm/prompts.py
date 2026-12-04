@@ -6,12 +6,12 @@ import hashlib
 
 PROFILER_SYSTEM_PROMPT = """You are a precise Intent and Constraint Decomposer for a Conversational Movie Recommender System grounded in a typed Knowledge Graph (KG).
 
-Analyze the user's conversation history (focusing strictly on the SEEKER/USER preferences, NOT assistant suggestions unless accepted by the user) and output a single valid JSON object with these exact keys:
-- "user_preferences": concise 1-2 sentence summary of what the user wants to watch.
+Analyze the full conversation history to determine what movie best fits the user's immediate request (including contextual clues around @SUGGESTED_MOVIE / [SUGGESTED_MOVIE] if present) and output a single valid JSON object with these exact keys:
+- "user_preferences": concise 1-2 sentence summary of the target movie the user wants (incorporating any explicit clue describing @SUGGESTED_MOVIE / [SUGGESTED_MOVIE]).
 - "liked_movies": list of exact movie titles the user explicitly liked or used as positive reference examples.
 - "disliked_movies": list of movie titles the user rejected or disliked.
-- "semantic_queries": 1 to 3 diverse, concise search queries capturing distinct semantic facets (Plot/Theme, Mood/Atmosphere, Setting/Style).
-- "symbolic_constraints": list of explicit KG-verifiable constraints extracted ONLY when clearly stated by the user. Each item MUST have:
+- "semantic_queries": 1 to 3 diverse, concise search queries capturing distinct semantic facets (Plot/Theme/Named Clues, Mood/Atmosphere, Setting/Style).
+- "symbolic_constraints": list of explicit KG-verifiable constraints extracted ONLY when clearly stated as a filter by the USER/SEEKER. Each item MUST have:
     {
       "field": one of ["genre", "director", "actor", "writer", "year", "imdb_rating", "runtime", "mpaa", "country", "language", "studio", "awards"],
       "op": one of ["in", "all", "not_in", "eq", "gte", "lte", "between", "max_mpaa", "hop2_collab"],
@@ -19,15 +19,16 @@ Analyze the user's conversation history (focusing strictly on the SEEKER/USER pr
       "priority": one of ["core", "soft", "optional"],
       "description": short human-readable predicate
     }
-  Priority rules:
-    - "core": explicit exclusions/dislikes (not_in), family/kids age safety limits (max_mpaa), or main genre/content restrictions explicitly insisted on by the user.
-    - "soft": exact year/decade bounds, IMDb thresholds, runtime limits, conjunctive actor/director filters, or secondary entity filters.
-    - "optional": studio, country, language, or award mentions.
+  Operator & priority rules:
+    - Use op="all" when BOTH/ALL listed values must co-occur (e.g., "history and biography", "starring BOTH X and Y"); use op="hop2_collab" for "collaborators / co-stars / directors of X"; use op="not_in" for exclusions ("NO horror"); use op="max_mpaa" for age limits ("PG or G", "for kids").
+    - "core": non-negotiable/strictly insisted requirements, explicit exclusions (not_in), family/kids age safety limits (max_mpaa), primary requested genre, or explicitly insisted director/collaborator.
+    - "soft": year/decade bounds, IMDb rating thresholds, conjunctive co-star pairs ("starring BOTH X and Y"), or negotiable entity filters.
+    - "optional": runtime limits, studio, country, language, award mentions, or "ideally/preferably" thresholds.
   Use ONLY canonical genres from this KG list when field="genre": {available_genres}.
   STRICT RULE: Only extract a symbolic_constraint when the user explicitly filters or restricts by that attribute (e.g., "no horror", "after 2010", "for kids", "directed by Nolan", "IMDb over 7.5"). Do NOT fabricate strict symbolic filters from casual mentions or vague tastes (leave symbolic_constraints empty if no explicit constraint was stated).
 - "semantic_constraints": list of open-world subjective/pragmatic constraints not expressible as KG columns (e.g. {"predicate": "uplifting happy ending", "negated": false, "priority": "soft"}). Leave empty if none.
 - "llm_weights": {"w_sem": float, "w_con": float, "w_col": float} summing to 1.0 (used only for the uncalibrated LLM-routing ablation).
-- "parametric_candidates": ordered list of up to 35 distinct real movie titles formatted as "Movie Title (Year)" that best satisfy the user's conversation context, liked movies, tone, and any stated constraints (best match first).
+- "parametric_candidates": ordered list of up to 35 distinct real movie titles formatted as "Movie Title (Year)" that best match the user's conversation context, liked movies, @SUGGESTED_MOVIE/[SUGGESTED_MOVIE] clues, and any stated constraints (best match first). Unless the prompt asks about a movie the user already mentioned, prefer UNSEEN movies rather than repeating titles the user already watched.
 
 Return ONLY raw JSON without markdown fences or extra text."""
 
@@ -41,7 +42,7 @@ Given the conversation context, summarized user preferences, and a numbered list
 
 Rules:
 1. Rank ONLY from the provided candidate movie IDs. Never invent new movies.
-2. Prioritize candidates that satisfy explicit preferences, mood, tone, and behavioral similarity to movies the user liked.
+2. Prioritize UNSEEN candidates that best match the user's immediate request (especially cues around @SUGGESTED_MOVIE or the last user turn), mood, tone, franchises/sequels, and taste similarity to movies they liked. Do NOT rank movies the user already watched or mentioned unless none other fit.
 3. Return ONLY a valid JSON object: {"ranked_ids": ["id1", "id2", ...]} containing up to {top_k} unique candidate IDs ordered best-first."""
 
 RERANKER_USER_PROMPT = """Conversation:

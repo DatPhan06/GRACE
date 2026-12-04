@@ -136,7 +136,8 @@ def _build_dev_examples_for_qpp(
             semantic_queries=prof.semantic_queries or [prof.user_preferences],
             constraints=prof.constraints,
             liked_movies=prof.liked_movies,
-            pool_size=100,
+            dialog_text=ctx,
+            pool_size=150,
         )
         dev_examples.append(
             {
@@ -574,7 +575,11 @@ def main() -> None:
             cache_dir=cache_dir,
         )
         collab = CollaborativeRetriever(kg=kg)
-        cf_stats = collab.fit_from_train_dialogs(train_path)
+        cf_stats = collab.fit_from_train_dialogs(
+            train_path,
+            dense_model=sem._st_model,
+            cache_dir=cache_dir,
+        )
         print(f"Train-split CF stats (zero test leakage): {cf_stats}")
 
         router = QPPRouter(mode="qpp_zeroshot")
@@ -585,7 +590,12 @@ def main() -> None:
             print(f"Calibrating 9-param shared QPP router with strictly leak-free 3-fold dev CV ({args.calibrate_dev} examples)...")
             dev_holdout = max(args.calibrate_dev * 2, 500)
             dev_collab = CollaborativeRetriever(kg=kg)
-            dev_collab.fit_from_train_dialogs(train_path, exclude_tail_n=dev_holdout)
+            dev_collab.fit_from_train_dialogs(
+                train_path,
+                exclude_tail_n=dev_holdout,
+                dense_model=sem._st_model,
+                cache_dir=cache_dir,
+            )
             dev_retriever = HybridRetriever(kg=kg, semantic=sem, collaborative=dev_collab, router=router)
             dev_ex = _build_dev_examples_for_qpp(
                 kg=kg,
