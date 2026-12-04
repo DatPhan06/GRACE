@@ -378,7 +378,7 @@ class LocalLLMBackend:
         seed: Optional[int] = None,
     ) -> ProfileOutput:
         sys_p = PROFILER_SYSTEM_PROMPT.replace("{available_genres}", ", ".join(sorted(available_genres)))
-        usr_p = PROFILER_USER_PROMPT.format(conversation=conversation)
+        usr_p = PROFILER_USER_PROMPT.replace("{conversation}", conversation)
         raw = self.generate_text(sys_p, usr_p, max_new_tokens=768, temperature=temperature, seed=seed)
         return self._parse_profile_raw(raw, conversation)
 
@@ -390,7 +390,7 @@ class LocalLLMBackend:
         seed: Optional[int] = None,
     ) -> Tuple[List[ProfileOutput], List[Dict[str, Any]]]:
         sys_p = PROFILER_SYSTEM_PROMPT.replace("{available_genres}", ", ".join(sorted(available_genres)))
-        prompts = [(sys_p, PROFILER_USER_PROMPT.format(conversation=c)) for c in conversations]
+        prompts = [(sys_p, PROFILER_USER_PROMPT.replace("{conversation}", c)) for c in conversations]
         raws, usages = self.generate_batch(prompts, max_new_tokens=768, temperature=temperature, seed=seed)
         return [self._parse_profile_raw(r, c) for r, c in zip(raws, conversations)], usages
 
@@ -409,11 +409,11 @@ class LocalLLMBackend:
                 f"| Rated: {m.rated or 'N/A'} | IMDb: {m.imdb_rating or 'N/A'} "
                 f"| Dir: {', '.join(m.directors[:2])} | Cast: {', '.join(m.actors[:3])} | Plot: {plot_snip}"
             )
-        sys_p = RERANKER_SYSTEM_PROMPT.format(top_k=top_k)
-        usr_p = RERANKER_USER_PROMPT.format(
-            conversation=conversation[-1800:],
-            user_preferences=user_preferences,
-            candidates_str="\n".join(lines),
+        sys_p = RERANKER_SYSTEM_PROMPT.replace("{top_k}", str(top_k))
+        usr_p = (
+            RERANKER_USER_PROMPT.replace("{conversation}", conversation[-1800:])
+            .replace("{user_preferences}", user_preferences)
+            .replace("{candidates_str}", "\n".join(lines))
         )
         return sys_p, usr_p
 
@@ -462,10 +462,10 @@ class LocalLLMBackend:
             f"| Studio: {', '.join(m.studios[:2])} | Plot: {m.plot[:150]}"
             for m in candidates
         ]
-        usr_p = PURE_LLM_CRITIC_USER_PROMPT.format(
-            user_preferences=user_preferences,
-            constraints="; ".join(constraints) if constraints else "None",
-            candidates_str="\n".join(lines),
+        usr_p = (
+            PURE_LLM_CRITIC_USER_PROMPT.replace("{user_preferences}", user_preferences)
+            .replace("{constraints}", "; ".join(constraints) if constraints else "None")
+            .replace("{candidates_str}", "\n".join(lines))
         )
         return PURE_LLM_CRITIC_SYSTEM_PROMPT, usr_p
 
@@ -501,10 +501,12 @@ class LocalLLMBackend:
         semantic_queries: Sequence[str],
         critic_reasoning: str,
     ) -> Tuple[List[SymbolicConstraint], List[str]]:
-        usr_p = PURE_LLM_RELAX_USER_PROMPT.format(
-            constraints_json=json.dumps([c.to_dict() for c in constraints.symbolic], ensure_ascii=False),
-            semantic_queries="; ".join(semantic_queries),
-            critic_reasoning=critic_reasoning,
+        usr_p = (
+            PURE_LLM_RELAX_USER_PROMPT.replace(
+                "{constraints_json}", json.dumps([c.to_dict() for c in constraints.symbolic], ensure_ascii=False)
+            )
+            .replace("{semantic_queries}", "; ".join(semantic_queries))
+            .replace("{critic_reasoning}", critic_reasoning)
         )
         raw = self.generate_text(PURE_LLM_RELAX_SYSTEM_PROMPT, usr_p, max_new_tokens=512)
         data = _extract_json_object(raw)
@@ -519,11 +521,11 @@ class LocalLLMBackend:
         prompts = [
             (
                 PURE_LLM_RELAX_SYSTEM_PROMPT,
-                PURE_LLM_RELAX_USER_PROMPT.format(
-                    constraints_json=json.dumps([c.to_dict() for c in cs.symbolic], ensure_ascii=False),
-                    semantic_queries="; ".join(sq),
-                    critic_reasoning=reason,
-                ),
+                PURE_LLM_RELAX_USER_PROMPT.replace(
+                    "{constraints_json}", json.dumps([c.to_dict() for c in cs.symbolic], ensure_ascii=False)
+                )
+                .replace("{semantic_queries}", "; ".join(sq))
+                .replace("{critic_reasoning}", reason),
             )
             for cs, sq, reason in items
         ]
@@ -537,8 +539,8 @@ class LocalLLMBackend:
         return out, usages
 
     def zero_shot_recommend(self, conversation: str, top_k: int = 50) -> List[str]:
-        sys_p = ZERO_SHOT_SYSTEM_PROMPT.format(top_k=top_k)
-        usr_p = ZERO_SHOT_USER_PROMPT.format(conversation=conversation[-2000:])
+        sys_p = ZERO_SHOT_SYSTEM_PROMPT.replace("{top_k}", str(top_k))
+        usr_p = ZERO_SHOT_USER_PROMPT.replace("{conversation}", conversation[-2000:])
         raw = self.generate_text(sys_p, usr_p, max_new_tokens=768)
         data = _extract_json_object(raw)
         titles = data.get("titles", [])
@@ -549,8 +551,8 @@ class LocalLLMBackend:
         conversations: Sequence[str],
         top_k: int = 50,
     ) -> Tuple[List[List[str]], List[Dict[str, Any]]]:
-        sys_p = ZERO_SHOT_SYSTEM_PROMPT.format(top_k=top_k)
-        prompts = [(sys_p, ZERO_SHOT_USER_PROMPT.format(conversation=c[-2000:])) for c in conversations]
+        sys_p = ZERO_SHOT_SYSTEM_PROMPT.replace("{top_k}", str(top_k))
+        prompts = [(sys_p, ZERO_SHOT_USER_PROMPT.replace("{conversation}", c[-2000:])) for c in conversations]
         raws, usages = self.generate_batch(prompts, max_new_tokens=768)
         parsed: List[List[str]] = []
         for r in raws:
