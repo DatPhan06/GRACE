@@ -264,3 +264,28 @@ def test_qpp_router_prevents_empty_stream_dilution() -> None:
     assert w["con"] == 0.0
     assert abs(w["sem"] + w["con"] + w["col"] - 1.0) < 1e-9
     assert w["sem"] > 0.0 and w["col"] > 0.0
+
+
+def test_run_batch_matches_run_turn(inspired_kg: KnowledgeGraphEngine) -> None:
+    """Verify batched pipeline execution produces identical ranked outputs to serial run_turn."""
+    sem = SemanticRetriever(inspired_kg, backend="tfidf")
+    col = CollaborativeRetriever(inspired_kg)
+    router = QPPRouter(mode="qpp_zeroshot")
+    retriever = HybridRetriever(inspired_kg, sem, col, router)
+    llm = RuleBasedFallbackBackend(inspired_kg)
+    reranker = DecoupledReranker(inspired_kg, cross_encoder_model=None, llm_backend=llm, use_cross_encoder=False, use_llm_stage2=False)
+
+    test_inputs = [
+        {"conversation": "I want a great sci-fi movie after 2010, no horror please.", "top_k": 50},
+        {"conversation": "Looking for a comedy movie rated above 7.5 for kids.", "top_k": 50},
+        {"conversation": "I loved Inception (2010) and Interstellar (2014), suggest something similar.", "top_k": 50},
+    ]
+
+    for cfg_name in ("argos_ns", "grace_local", "argos_v1", "macs_style"):
+        pipe = ARGOSNSPipeline(inspired_kg, retriever, reranker, llm, PRESET_CONFIGS[cfg_name])
+        serial = [pipe.run_turn(conversation=x["conversation"], top_k=x["top_k"]) for x in test_inputs]
+        batched = pipe.run_batch(test_inputs)
+        assert len(batched) == len(serial)
+        for s_res, b_res in zip(serial, batched):
+            assert b_res.ranked_ids == s_res.ranked_ids, f"Mismatch in {cfg_name}!"
+            assert b_res.relaxation_triggered == s_res.relaxation_triggered

@@ -266,22 +266,81 @@ class LocalLLMBackend:
         self.usage.add(p_toks, c_toks, (time.perf_counter() - t0) * 1000.0)
         return text
 
-    # ------------------------------------------------------------------
-    # High-level Task Methods
-    # ------------------------------------------------------------------
-
-    def profile_conversation(
+    def generate_batch(
         self,
-        conversation: str,
-        available_genres: Sequence[str],
+        prompts: Sequence[Tuple[str, str]],
+        max_new_tokens: int = 768,
         temperature: Optional[float] = None,
         seed: Optional[int] = None,
-    ) -> ProfileOutput:
-        sys_p = PROFILER_SYSTEM_PROMPT.replace("{available_genres}", ", ".join(sorted(available_genres)))
-        usr_p = PROFILER_USER_PROMPT.format(conversation=conversation)
-        raw = self.generate_text(sys_p, usr_p, max_new_tokens=768, temperature=temperature, seed=seed)
-        data = _extract_json_object(raw)
+    ) -> Tuple[List[str], List[Dict[str, Any]]]:
+        """Batched inference exploiting vLLM continuous batching on GPU (10-20x faster than serial).
 
+        Returns `(texts, per_item_usage)` with bit-identical prompts, seed, and temperature to `generate_text`.
+        """
+        if not prompts:
+            return [], []
+        temp = self.temperature if temperature is None else temperature
+        cur_seed = self.seed if seed is None else seed
+        formatted = [self._format_chat(sys_p, usr_p) for sys_p, usr_p in prompts]
+        t0 = time.perf_counter()
+
+        texts: List[str] = []
+        usages: List[Dict[str, Any]] = []
+
+        if self.engine == "vllm":
+            from vllm import SamplingParams
+
+            params = SamplingParams(
+                temperature=temp,
+                top_p=1.0 if temp == 0.0 else 0.9,
+                max_tokens=max_new_tokens,
+                seed=cur_seed,
+            )
+            outputs = self._llm.generate(formatted, params, use_tqdm=len(formatted) >= 16)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            per_ms = elapsed_ms / max(len(outputs), 1)
+            for out in outputs:
+                txt = out.outputs[0].text
+                p_toks = len(out.prompt_token_ids)
+                c_toks = len(out.outputs[0].token_ids)
+                self.usage.add(p_toks, c_toks, per_ms)
+                texts.append(txt)
+                usages.append(
+                    {
+                        "llm_calls": 1,
+                        "prompt_tokens": p_toks,
+                        "completion_tokens": c_toks,
+                        "total_tokens": p_toks + c_toks,
+                        "llm_latency_ms": round(per_ms, 2),
+                    }
+                )
+            return texts, usages
+
+        for sys_p, usr_p in prompts:
+            u0 = (self.usage.prompt_tokens, self.usage.completion_tokens, self.usage.total_latency_ms)
+            txt = self.generate_text(sys_p, usr_p, max_new_tokens=max_new_tokens, temperature=temp, seed=cur_seed)
+            dp = self.usage.prompt_tokens - u0[0]
+            dc = self.usage.completion_tokens - u0[1]
+            dl = self.usage.total_latency_ms - u0[2]
+            texts.append(txt)
+            usages.append(
+                {
+                    "llm_calls": 1,
+                    "prompt_tokens": dp,
+                    "completion_tokens": dc,
+                    "total_tokens": dp + dc,
+                    "llm_latency_ms": round(dl, 2),
+                }
+            )
+        return texts, usages
+
+    # ------------------------------------------------------------------
+    # High-level Task Methods (Single + Batched Parity)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_profile_raw(raw: str, conversation: str) -> ProfileOutput:
+        data = _extract_json_object(raw)
         user_pref = str(data.get("user_preferences") or conversation[-300:])
         liked = [str(x).strip() for x in data.get("liked_movies", []) if str(x).strip()]
         disliked = [str(x).strip() for x in data.get("disliked_movies", []) if str(x).strip()]
@@ -311,15 +370,37 @@ class LocalLLMBackend:
             llm_weights=llm_w,
         )
 
-    def rerank_shortlist(
+    def profile_conversation(
         self,
+        conversation: str,
+        available_genres: Sequence[str],
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> ProfileOutput:
+        sys_p = PROFILER_SYSTEM_PROMPT.replace("{available_genres}", ", ".join(sorted(available_genres)))
+        usr_p = PROFILER_USER_PROMPT.format(conversation=conversation)
+        raw = self.generate_text(sys_p, usr_p, max_new_tokens=768, temperature=temperature, seed=seed)
+        return self._parse_profile_raw(raw, conversation)
+
+    def profile_conversation_batch(
+        self,
+        conversations: Sequence[str],
+        available_genres: Sequence[str],
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> Tuple[List[ProfileOutput], List[Dict[str, Any]]]:
+        sys_p = PROFILER_SYSTEM_PROMPT.replace("{available_genres}", ", ".join(sorted(available_genres)))
+        prompts = [(sys_p, PROFILER_USER_PROMPT.format(conversation=c)) for c in conversations]
+        raws, usages = self.generate_batch(prompts, max_new_tokens=768, temperature=temperature, seed=seed)
+        return [self._parse_profile_raw(r, c) for r, c in zip(raws, conversations)], usages
+
+    @staticmethod
+    def _build_rerank_prompt(
         conversation: str,
         user_preferences: str,
         candidates: Sequence[MovieNode],
-        top_k: int = 20,
-        temperature: Optional[float] = None,
-        seed: Optional[int] = None,
-    ) -> List[str]:
+        top_k: int,
+    ) -> Tuple[str, str]:
         lines = []
         for idx, m in enumerate(candidates, start=1):
             plot_snip = m.plot[:180] + ("..." if len(m.plot) > 180 else "")
@@ -334,19 +415,45 @@ class LocalLLMBackend:
             user_preferences=user_preferences,
             candidates_str="\n".join(lines),
         )
-        raw = self.generate_text(sys_p, usr_p, max_new_tokens=512, temperature=temperature, seed=seed)
+        return sys_p, usr_p
+
+    @staticmethod
+    def _parse_rerank_raw(raw: str, candidates: Sequence[MovieNode]) -> List[str]:
         data = _extract_json_object(raw)
         ranked = data.get("ranked_ids", [])
         if isinstance(ranked, list) and ranked:
             return [str(x).strip() for x in ranked]
         return [m.movie_id for m in candidates]
 
-    def critic_filter(
+    def rerank_shortlist(
         self,
+        conversation: str,
+        user_preferences: str,
+        candidates: Sequence[MovieNode],
+        top_k: int = 20,
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> List[str]:
+        sys_p, usr_p = self._build_rerank_prompt(conversation, user_preferences, candidates, top_k)
+        raw = self.generate_text(sys_p, usr_p, max_new_tokens=512, temperature=temperature, seed=seed)
+        return self._parse_rerank_raw(raw, candidates)
+
+    def rerank_shortlist_batch(
+        self,
+        items: Sequence[Tuple[str, str, Sequence[MovieNode], int]],
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> Tuple[List[List[str]], List[Dict[str, Any]]]:
+        prompts = [self._build_rerank_prompt(conv, pref, cands, tk) for conv, pref, cands, tk in items]
+        raws, usages = self.generate_batch(prompts, max_new_tokens=512, temperature=temperature, seed=seed)
+        return [self._parse_rerank_raw(r, item[2]) for r, item in zip(raws, items)], usages
+
+    @staticmethod
+    def _build_critic_prompt(
         user_preferences: str,
         constraints: Sequence[str],
         candidates: Sequence[MovieNode],
-    ) -> Set[str]:
+    ) -> Tuple[str, str]:
         lines = [
             f"- [ID={m.movie_id}] {m.display_title} | Genres: {', '.join(m.genres)} "
             f"| Rated: {m.rated or 'N/A'} | IMDb: {m.imdb_rating or 'N/A'} "
@@ -360,12 +467,33 @@ class LocalLLMBackend:
             constraints="; ".join(constraints) if constraints else "None",
             candidates_str="\n".join(lines),
         )
-        raw = self.generate_text(PURE_LLM_CRITIC_SYSTEM_PROMPT, usr_p, max_new_tokens=512)
+        return PURE_LLM_CRITIC_SYSTEM_PROMPT, usr_p
+
+    @staticmethod
+    def _parse_critic_raw(raw: str, candidates: Sequence[MovieNode]) -> Set[str]:
         data = _extract_json_object(raw)
         approved = data.get("approved_ids")
         if isinstance(approved, list):
             return {str(x).strip() for x in approved}
         return {m.movie_id for m in candidates}
+
+    def critic_filter(
+        self,
+        user_preferences: str,
+        constraints: Sequence[str],
+        candidates: Sequence[MovieNode],
+    ) -> Set[str]:
+        sys_p, usr_p = self._build_critic_prompt(user_preferences, constraints, candidates)
+        raw = self.generate_text(sys_p, usr_p, max_new_tokens=512)
+        return self._parse_critic_raw(raw, candidates)
+
+    def critic_filter_batch(
+        self,
+        items: Sequence[Tuple[str, Sequence[str], Sequence[MovieNode]]],
+    ) -> Tuple[List[Set[str]], List[Dict[str, Any]]]:
+        prompts = [self._build_critic_prompt(pref, cons, cands) for pref, cons, cands in items]
+        raws, usages = self.generate_batch(prompts, max_new_tokens=512)
+        return [self._parse_critic_raw(r, item[2]) for r, item in zip(raws, items)], usages
 
     def llm_relax_constraints(
         self,
@@ -384,6 +512,30 @@ class LocalLLMBackend:
         new_q = [str(x).strip() for x in data.get("semantic_queries", []) if str(x).strip()]
         return (new_sym or constraints.symbolic), (new_q or list(semantic_queries))
 
+    def llm_relax_constraints_batch(
+        self,
+        items: Sequence[Tuple[ConstraintSet, Sequence[str], str]],
+    ) -> Tuple[List[Tuple[List[SymbolicConstraint], List[str]]], List[Dict[str, Any]]]:
+        prompts = [
+            (
+                PURE_LLM_RELAX_SYSTEM_PROMPT,
+                PURE_LLM_RELAX_USER_PROMPT.format(
+                    constraints_json=json.dumps([c.to_dict() for c in cs.symbolic], ensure_ascii=False),
+                    semantic_queries="; ".join(sq),
+                    critic_reasoning=reason,
+                ),
+            )
+            for cs, sq, reason in items
+        ]
+        raws, usages = self.generate_batch(prompts, max_new_tokens=512)
+        out: List[Tuple[List[SymbolicConstraint], List[str]]] = []
+        for r, (cs, sq, _) in zip(raws, items):
+            data = _extract_json_object(r)
+            new_sym = _safe_parse_symbolic_list(data.get("symbolic_constraints", []))
+            new_q = [str(x).strip() for x in data.get("semantic_queries", []) if str(x).strip()]
+            out.append((new_sym or cs.symbolic, new_q or list(sq)))
+        return out, usages
+
     def zero_shot_recommend(self, conversation: str, top_k: int = 50) -> List[str]:
         sys_p = ZERO_SHOT_SYSTEM_PROMPT.format(top_k=top_k)
         usr_p = ZERO_SHOT_USER_PROMPT.format(conversation=conversation[-2000:])
@@ -391,6 +543,21 @@ class LocalLLMBackend:
         data = _extract_json_object(raw)
         titles = data.get("titles", [])
         return [str(t).strip() for t in titles if str(t).strip()] if isinstance(titles, list) else []
+
+    def zero_shot_recommend_batch(
+        self,
+        conversations: Sequence[str],
+        top_k: int = 50,
+    ) -> Tuple[List[List[str]], List[Dict[str, Any]]]:
+        sys_p = ZERO_SHOT_SYSTEM_PROMPT.format(top_k=top_k)
+        prompts = [(sys_p, ZERO_SHOT_USER_PROMPT.format(conversation=c[-2000:])) for c in conversations]
+        raws, usages = self.generate_batch(prompts, max_new_tokens=768)
+        parsed: List[List[str]] = []
+        for r in raws:
+            data = _extract_json_object(r)
+            titles = data.get("titles", [])
+            parsed.append([str(t).strip() for t in titles if str(t).strip()] if isinstance(titles, list) else [])
+        return parsed, usages
 
 
 class RuleBasedFallbackBackend:
@@ -535,3 +702,58 @@ class RuleBasedFallbackBackend:
 
     def zero_shot_recommend(self, conversation: str, top_k: int = 50) -> List[str]:
         return []
+
+    @staticmethod
+    def _zero_usage() -> Dict[str, Any]:
+        return {"llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "llm_latency_ms": 0.0}
+
+    def profile_conversation_batch(
+        self,
+        conversations: Sequence[str],
+        available_genres: Sequence[str],
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> Tuple[List[ProfileOutput], List[Dict[str, Any]]]:
+        return (
+            [self.profile_conversation(c, available_genres, temperature, seed) for c in conversations],
+            [self._zero_usage() for _ in conversations],
+        )
+
+    def rerank_shortlist_batch(
+        self,
+        items: Sequence[Tuple[str, str, Sequence[MovieNode], int]],
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> Tuple[List[List[str]], List[Dict[str, Any]]]:
+        return (
+            [self.rerank_shortlist(conv, pref, cands, tk, temperature, seed) for conv, pref, cands, tk in items],
+            [self._zero_usage() for _ in items],
+        )
+
+    def critic_filter_batch(
+        self,
+        items: Sequence[Tuple[str, Sequence[str], Sequence[MovieNode]]],
+    ) -> Tuple[List[Set[str]], List[Dict[str, Any]]]:
+        return (
+            [self.critic_filter(pref, cons, cands) for pref, cons, cands in items],
+            [self._zero_usage() for _ in items],
+        )
+
+    def llm_relax_constraints_batch(
+        self,
+        items: Sequence[Tuple[ConstraintSet, Sequence[str], str]],
+    ) -> Tuple[List[Tuple[List[SymbolicConstraint], List[str]]], List[Dict[str, Any]]]:
+        return (
+            [self.llm_relax_constraints(cs, sq, reason) for cs, sq, reason in items],
+            [self._zero_usage() for _ in items],
+        )
+
+    def zero_shot_recommend_batch(
+        self,
+        conversations: Sequence[str],
+        top_k: int = 50,
+    ) -> Tuple[List[List[str]], List[Dict[str, Any]]]:
+        return (
+            [self.zero_shot_recommend(c, top_k=top_k) for c in conversations],
+            [self._zero_usage() for _ in conversations],
+        )

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -61,8 +62,8 @@ class DecoupledReranker:
             max_length=512,
         )
 
-    def score_pairs(self, query: str, texts: List[str]) -> List[float]:
-        """Score (query, document) pairs; also reused as Stage 4b semantic constraint scorer."""
+    def score_pairs(self, query: str, texts: List[str], apply_sigmoid: bool = False) -> List[float]:
+        """Score (query, document) pairs; optionally sigmoid-calibrated for Stage 4b semantic checks."""
         if not texts:
             return []
         if self._cross_encoder is None:
@@ -73,24 +74,29 @@ class DecoupledReranker:
             batch_size=self.batch_size,
             show_progress_bar=False,
         )
+        if apply_sigmoid:
+            return [1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, float(s))))) for s in scores]
         return [float(s) for s in scores]
 
-    def rerank(
+    def score_pairs_prob(self, query: str, texts: List[str]) -> List[float]:
+        """Sigmoid-calibrated [0, 1] semantic entailment probability for Stage 4b verifier."""
+        return self.score_pairs(query, texts, apply_sigmoid=True)
+
+    def rerank_stage1(
         self,
         query: str,
         candidate_ids: Sequence[str],
-        conversation: str = "",
         top_k: int = 50,
-    ) -> RerankOutput:
-        """Two-stage reranking that strictly preserves full `top_k` depth (e.g., 50)."""
+        force_cross_encoder: Optional[bool] = None,
+    ) -> Tuple[List[str], Dict[str, float], float]:
+        """Stage 1 Cross-Encoder scoring, preserving >= max(top_k, stage2_window)."""
         valid_ids = [mid for mid in candidate_ids if mid in self.kg.movies]
         if not valid_ids:
-            return RerankOutput([], [], {}, 0.0, 0.0)
+            return [], {}, 0.0
 
-        # Stage 1: Cross-Encoder SLM over full candidate pool
+        use_ce = self.use_cross_encoder if force_cross_encoder is None else force_cross_encoder
         t0 = time.perf_counter()
-        stage1_scores: Dict[str, float] = {}
-        if self.use_cross_encoder and self._cross_encoder is not None:
+        if use_ce and self._cross_encoder is not None:
             texts = [self.kg.movies[mid].rich_text for mid in valid_ids]
             raw_scores = self.score_pairs(query, texts)
             scored = list(zip(valid_ids, raw_scores))
@@ -101,33 +107,18 @@ class DecoupledReranker:
             stage1_ids = list(valid_ids)
             stage1_scores = {mid: 1.0 / (idx + 1) for idx, mid in enumerate(stage1_ids)}
         stage1_ms = (time.perf_counter() - t0) * 1000.0
-
-        # Preserve at least max(top_k, stage2_window)
         keep_k = max(top_k, self.stage2_window)
-        stage1_kept = stage1_ids[:keep_k]
+        return stage1_ids[:keep_k], stage1_scores, stage1_ms
 
-        # Stage 2: Generative Local LLM reasoning over Top-`stage2_window` shortlist
-        t1 = time.perf_counter()
-        if not self.use_llm_stage2 or self.llm_backend is None or len(stage1_kept) <= 1:
-            return RerankOutput(
-                ranked_ids=stage1_kept[:top_k],
-                stage1_ids=stage1_kept,
-                stage1_scores=stage1_scores,
-                stage1_latency_ms=stage1_ms,
-                stage2_latency_ms=0.0,
-            )
-
-        shortlist_ids = stage1_kept[: self.stage2_window]
-        tail_ids = stage1_kept[self.stage2_window :]
-        shortlist_nodes = [self.kg.movies[mid] for mid in shortlist_ids]
-
-        llm_order = self.llm_backend.rerank_shortlist(  # type: ignore[attr-defined]
-            conversation=conversation,
-            user_preferences=query,
-            candidates=shortlist_nodes,
-            top_k=len(shortlist_nodes),
-        )
-        # Ensure every shortlist ID appears exactly once (no hallucinated or dropped items)
+    def finalize_stage2(
+        self,
+        stage1_kept: Sequence[str],
+        llm_order: Sequence[str],
+        top_k: int = 50,
+    ) -> List[str]:
+        """Deduplicate LLM shortlist order, blend with Stage-1 ranks, and preserve full top_k tail."""
+        shortlist_ids = list(stage1_kept[: self.stage2_window])
+        tail_ids = list(stage1_kept[self.stage2_window :])
         seen = set()
         clean_llm: List[str] = []
         shortlist_set = set(shortlist_ids)
@@ -141,18 +132,46 @@ class DecoupledReranker:
                 seen.add(mid)
 
         if self.blend_stage1_stage2:
-            # Reciprocal rank stabilization between Stage 1 (Cross-Encoder) and Stage 2 (LLM)
             s1_rank = {mid: r for r, mid in enumerate(shortlist_ids, start=1)}
             s2_rank = {mid: r for r, mid in enumerate(clean_llm, start=1)}
-            blended = sorted(
+            final_head = sorted(
                 shortlist_ids,
                 key=lambda mid: -(0.35 / (10.0 + s1_rank[mid]) + 0.65 / (10.0 + s2_rank[mid])),
             )
-            final_head = blended
         else:
             final_head = clean_llm
+        return (final_head + tail_ids)[:top_k]
 
-        final_ids = (final_head + tail_ids)[:top_k]
+    def rerank(
+        self,
+        query: str,
+        candidate_ids: Sequence[str],
+        conversation: str = "",
+        top_k: int = 50,
+    ) -> RerankOutput:
+        """Two-stage reranking that strictly preserves full `top_k` depth (e.g., 50)."""
+        stage1_kept, stage1_scores, stage1_ms = self.rerank_stage1(query, candidate_ids, top_k=top_k)
+        if not stage1_kept:
+            return RerankOutput([], [], {}, 0.0, 0.0)
+
+        t1 = time.perf_counter()
+        if not self.use_llm_stage2 or self.llm_backend is None or len(stage1_kept) <= 1:
+            return RerankOutput(
+                ranked_ids=stage1_kept[:top_k],
+                stage1_ids=stage1_kept,
+                stage1_scores=stage1_scores,
+                stage1_latency_ms=stage1_ms,
+                stage2_latency_ms=0.0,
+            )
+
+        shortlist_nodes = [self.kg.movies[mid] for mid in stage1_kept[: self.stage2_window]]
+        llm_order = self.llm_backend.rerank_shortlist(  # type: ignore[attr-defined]
+            conversation=conversation,
+            user_preferences=query,
+            candidates=shortlist_nodes,
+            top_k=len(shortlist_nodes),
+        )
+        final_ids = self.finalize_stage2(stage1_kept, llm_order, top_k=top_k)
         stage2_ms = (time.perf_counter() - t1) * 1000.0
 
         return RerankOutput(

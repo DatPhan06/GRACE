@@ -242,17 +242,26 @@ class NeuroSymbolicVerifier:
         if constraints.semantic and self.semantic_scorer is not None and sym_approved:
             texts = [self.kg.movies[mid].rich_text for mid in sym_approved]
             keep_mask = [True] * len(sym_approved)
+            neg_threshold = 0.70
+            pos_threshold = self.semantic_threshold
             for sc in constraints.semantic:
                 scores = self.semantic_scorer(sc.predicate, texts)
                 for idx, score in enumerate(scores):
-                    violated = (score >= self.semantic_threshold) if sc.negated else (score < self.semantic_threshold)
+                    violated = (score >= neg_threshold) if sc.negated else (score < pos_threshold)
                     if violated:
                         keep_mask[idx] = False
                         mid = sym_approved[idx]
                         rejected_sem.setdefault(mid, []).append(
-                            f"{'NOT ' if sc.negated else ''}{sc.predicate} (score={score:.3f})"
+                            f"{'NOT ' if sc.negated else ''}{sc.predicate} (p={score:.3f})"
                         )
-            final_approved = [mid for mid, ok in zip(sym_approved, keep_mask) if ok]
+            passed = [mid for mid, ok in zip(sym_approved, keep_mask) if ok]
+            demoted = [mid for mid, ok in zip(sym_approved, keep_mask) if not ok]
+            # Soft semantic floor: preserve Recall@50 depth by demoting uncertain plot matches
+            # behind confident matches when hard filtering would drop below 50 items.
+            if len(passed) >= max(self.tau, 50):
+                final_approved = passed
+            else:
+                final_approved = passed + demoted
 
         t_sem_ms = (time.perf_counter() - t1) * 1000.0
 

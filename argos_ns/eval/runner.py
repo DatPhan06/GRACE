@@ -176,8 +176,9 @@ def run_standard_crs_eval(
     meta: Dict[str, Any],
     profile_cache: Optional[Dict[int, ProfileOutput]] = None,
     resume: bool = True,
+    batch_size: int = 200,
 ) -> Tuple[Path, Dict[str, Any]]:
-    """Run controlled evaluation on ReDial or INSPIRED and log full JSONL traces."""
+    """Run controlled evaluation on ReDial or INSPIRED and log full JSONL traces (batched)."""
     run_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = run_dir / "predictions.jsonl"
     meta_path = run_dir / "run_meta.json"
@@ -203,64 +204,70 @@ def run_standard_crs_eval(
     freqs = sorted(collab.train_popularity(mid) for mid in kg.movies.keys())
     tail_cutoff = freqs[int(0.80 * len(freqs))] if freqs else 0
 
+    pending = [(orig_idx, rec) for orig_idx, rec in dialogs if str(orig_idx) not in done_ids]
     mode = "a" if resume and jsonl_path.exists() else "w"
+    bs = max(1, int(batch_size))
     with open(jsonl_path, mode, encoding="utf-8") as out_f:
-        for orig_idx, rec in tqdm(dialogs, desc=f"{meta['dataset']}:{config.name}", leave=False):
-            ex_id = str(orig_idx)
-            if ex_id in done_ids:
-                continue
-            turns = rec.get("dialog", [])
-            ctx = "\n".join(turns)
-            raw_t = rec.get("target", "")
-            targets = [raw_t] if isinstance(raw_t, str) else list(raw_t)
+        for start in range(0, len(pending), bs):
+            chunk = pending[start : start + bs]
+            batch_items: List[Dict[str, Any]] = []
+            chunk_meta: List[Tuple[int, List[str], bool, bool]] = []
+            for orig_idx, rec in chunk:
+                turns = rec.get("dialog", [])
+                ctx = "\n".join(turns)
+                raw_t = rec.get("target", "")
+                targets = [raw_t] if isinstance(raw_t, str) else list(raw_t)
 
-            # Check if target already appears in prior conversation context
-            ctx_low = ctx.lower()
-            target_in_ctx = any(
-                (re.sub(r"\s*\(\d{4}\)", "", str(t)).strip().lower() in ctx_low)
-                for t in targets
-                if str(t).strip()
-            )
-            target_ids = [tid for t in targets for tid in kg.resolve_title(str(t))[:1]]
-            is_tail = bool(target_ids and all(collab.train_popularity(tid) <= tail_cutoff for tid in target_ids))
+                ctx_low = ctx.lower()
+                target_in_ctx = any(
+                    (re.sub(r"\s*\(\d{4}\)", "", str(t)).strip().lower() in ctx_low)
+                    for t in targets
+                    if str(t).strip()
+                )
+                target_ids = [tid for t in targets for tid in kg.resolve_title(str(t))[:1]]
+                is_tail = bool(target_ids and all(collab.train_popularity(tid) <= tail_cutoff for tid in target_ids))
 
-            explicit_liked = rec.get("liked_movies")
-            cached_prof = profile_cache.get(orig_idx) if profile_cache is not None else None
+                cached_prof = profile_cache.get(orig_idx) if profile_cache is not None else None
+                batch_items.append(
+                    {
+                        "conversation": ctx,
+                        "explicit_liked_movies": rec.get("liked_movies"),
+                        "precomputed_profile": cached_prof,
+                        "top_k": config.top_k,
+                    }
+                )
+                chunk_meta.append((orig_idx, targets, target_in_ctx, is_tail))
 
-            res = pipeline.run_turn(
-                conversation=ctx,
-                explicit_liked_movies=explicit_liked,
-                precomputed_profile=cached_prof,
-                top_k=config.top_k,
-            )
-            if profile_cache is not None and orig_idx not in profile_cache:
-                profile_cache[orig_idx] = res.profile
+            results = pipeline.run_batch(batch_items)
+            for (orig_idx, targets, target_in_ctx, is_tail), res in zip(chunk_meta, results):
+                if profile_cache is not None and orig_idx not in profile_cache:
+                    profile_cache[orig_idx] = res.profile
 
-            metrics = compute_ranking_metrics_for_item(
-                recommended_titles=res.ranked_titles,
-                ground_truth_titles=targets,
-                ks=(1, 5, 10, 50),
-                catalog_title_keys=catalog_title_keys,
-            )
+                metrics = compute_ranking_metrics_for_item(
+                    recommended_titles=res.ranked_titles,
+                    ground_truth_titles=targets,
+                    ks=(1, 5, 10, 50),
+                    catalog_title_keys=catalog_title_keys,
+                )
 
-            row = {
-                "id": ex_id,
-                "targets": targets,
-                "target_in_context": target_in_ctx,
-                "is_tail_target": is_tail,
-                "ranked_ids": res.ranked_ids[:50],
-                "ranked_titles": res.ranked_titles[:10],
-                "pool_size": len(res.candidate_pool_ids),
-                "weights": res.retrieval_weights,
-                "stream_counts": res.stream_counts,
-                "relaxation_triggered": res.relaxation_triggered,
-                "relaxation_status": res.relaxation.status if res.relaxation else "none",
-                "total_latency_ms": round(res.total_latency_ms, 2),
-                "stage_latencies_ms": {k: round(v, 2) for k, v in res.stage_latencies_ms.items()},
-                "llm_usage": res.llm_usage,
-                "metrics": metrics,
-            }
-            out_f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                row = {
+                    "id": str(orig_idx),
+                    "targets": targets,
+                    "target_in_context": target_in_ctx,
+                    "is_tail_target": is_tail,
+                    "ranked_ids": res.ranked_ids[:50],
+                    "ranked_titles": res.ranked_titles[:10],
+                    "pool_size": len(res.candidate_pool_ids),
+                    "weights": res.retrieval_weights,
+                    "stream_counts": res.stream_counts,
+                    "relaxation_triggered": res.relaxation_triggered,
+                    "relaxation_status": res.relaxation.status if res.relaxation else "none",
+                    "total_latency_ms": round(res.total_latency_ms, 2),
+                    "stage_latencies_ms": {k: round(v, 2) for k, v in res.stage_latencies_ms.items()},
+                    "llm_usage": res.llm_usage,
+                    "metrics": metrics,
+                }
+                out_f.write(json.dumps(row, ensure_ascii=False) + "\n")
             out_f.flush()
 
     # Load all written rows to compute exact summary
@@ -286,8 +293,9 @@ def run_hardconst_eval(
     meta: Dict[str, Any],
     use_gold_constraints: bool = True,
     profile_cache: Optional[Dict[str, ProfileOutput]] = None,
+    batch_size: int = 200,
 ) -> Tuple[Path, Dict[str, Any]]:
-    """Run deterministic reliability & minimum-cost relaxation evaluation on CRS-HardConst."""
+    """Run deterministic reliability & minimum-cost relaxation evaluation on CRS-HardConst (batched)."""
     run_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = run_dir / "predictions.jsonl"
     meta_path = run_dir / "run_meta.json"
@@ -309,53 +317,60 @@ def run_hardconst_eval(
     )
 
     all_rows: List[Dict[str, Any]] = []
+    bs = max(1, int(batch_size))
     with open(jsonl_path, "w", encoding="utf-8") as out_f:
-        for q in tqdm(queries, desc=f"HardConst:{config.name}", leave=False):
-            gold_cs = q.to_constraint_set()
-            cached_prof = profile_cache.get(q.query_id) if profile_cache is not None else None
-            res = pipeline.run_turn(
-                conversation=q.utterance,
-                explicit_liked_movies=q.liked_movies,
-                explicit_constraints=gold_cs if use_gold_constraints else None,
-                precomputed_profile=cached_prof,
-                top_k=10,
-            )
-            if profile_cache is not None and q.query_id not in profile_cache:
-                profile_cache[q.query_id] = res.profile
+        for start in range(0, len(queries), bs):
+            chunk = queries[start : start + bs]
+            gold_list = [q.to_constraint_set() for q in chunk]
+            batch_items = [
+                {
+                    "conversation": q.utterance,
+                    "explicit_liked_movies": q.liked_movies,
+                    "explicit_constraints": gcs if use_gold_constraints else None,
+                    "precomputed_profile": profile_cache.get(q.query_id) if profile_cache is not None else None,
+                    "top_k": 10,
+                }
+                for q, gcs in zip(chunk, gold_list)
+            ]
+            results = pipeline.run_batch(batch_items)
+            for q, gold_cs, res in zip(chunk, gold_list, results):
+                if profile_cache is not None and q.query_id not in profile_cache:
+                    profile_cache[q.query_id] = res.profile
 
-            reported_cost = res.relaxation.total_cost if res.relaxation else 0.0
-            relax_status = res.relaxation.status if res.relaxation else "none"
-            metrics = evaluate_hardconst_record(
-                kg=kg,
-                recommended_ids=res.ranked_ids,
-                gold_constraints=gold_cs.symbolic,
-                is_satisfiable=q.is_satisfiable,
-                is_core_feasible=q.is_core_feasible,
-                optimal_relax_cost=q.optimal_relax_cost,
-                reported_relax_cost=reported_cost,
-                relax_status=relax_status,
-                eval_k=5,
-                tau=config.min_valid_tau,
-            )
+                reported_cost = res.relaxation.total_cost if res.relaxation else 0.0
+                relax_status = res.relaxation.status if res.relaxation else "none"
+                metrics = evaluate_hardconst_record(
+                    kg=kg,
+                    recommended_ids=res.ranked_ids,
+                    gold_constraints=gold_cs.symbolic,
+                    is_satisfiable=q.is_satisfiable,
+                    is_core_feasible=q.is_core_feasible,
+                    optimal_relax_cost=q.optimal_relax_cost,
+                    reported_relax_cost=reported_cost,
+                    relax_status=relax_status,
+                    eval_k=5,
+                    tau=config.min_valid_tau,
+                )
 
-            row = {
-                "id": q.query_id,
-                "category": q.category,
-                "is_satisfiable": q.is_satisfiable,
-                "is_core_feasible": q.is_core_feasible,
-                "optimal_relax_cost": q.optimal_relax_cost,
-                "reported_relax_cost": reported_cost if reported_cost != float("inf") else -1.0,
-                "relaxation_status": relax_status,
-                "oracle_calls": res.relaxation.oracle_calls if res.relaxation else 0,
-                "states_expanded": res.relaxation.states_expanded if res.relaxation else 0,
-                "ranked_ids": res.ranked_ids[:10],
-                "total_latency_ms": round(res.total_latency_ms, 2),
-                "stage_latencies_ms": {k: round(v, 3) for k, v in res.stage_latencies_ms.items()},
-                "llm_usage": res.llm_usage,
-                "metrics": metrics,
-            }
-            out_f.write(json.dumps(row, ensure_ascii=False) + "\n")
-            all_rows.append(row)
+                row = {
+                    "id": q.query_id,
+                    "category": q.category,
+                    "is_satisfiable": q.is_satisfiable,
+                    "is_core_feasible": q.is_core_feasible,
+                    "optimal_relax_cost": q.optimal_relax_cost,
+                    "reported_relax_cost": reported_cost if reported_cost != float("inf") else -1.0,
+                    "relaxation_status": relax_status,
+                    "oracle_calls": res.relaxation.oracle_calls if res.relaxation else 0,
+                    "states_expanded": res.relaxation.states_expanded if res.relaxation else 0,
+                    "ranked_ids": res.ranked_ids[:10],
+                    "total_latency_ms": round(res.total_latency_ms, 2),
+                    "stage_latencies_ms": {k: round(v, 3) for k, v in res.stage_latencies_ms.items()},
+                    "llm_usage": res.llm_usage,
+                    "metrics": metrics,
+                }
+                out_f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                all_rows.append(row)
+            out_f.flush()
 
     summary = aggregate_hardconst_records(all_rows)
     with open(summary_path, "w", encoding="utf-8") as f:
@@ -372,8 +387,9 @@ def run_multiturn_eval(
     config: PipelineConfig,
     run_dir: Path,
     meta: Dict[str, Any],
+    profile_cache: Optional[Dict[Tuple[str, int], ProfileOutput]] = None,
 ) -> Tuple[Path, Dict[str, Any]]:
-    """Evaluate Multi-Turn Session Constraint Persistence, Overwrites, and Exclusion Reversals."""
+    """Evaluate Multi-Turn Session Constraint Persistence, Overwrites, and Exclusion Reversals (turn-batched)."""
     run_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = run_dir / "predictions.jsonl"
     summary_path = run_dir / "summary.json"
@@ -386,23 +402,46 @@ def run_multiturn_eval(
         config=config,
     )
 
+    states = [SessionConstraintState() for _ in scenarios]
+    convo_lines_all: List[List[str]] = [[] for _ in scenarios]
+    final_results: List[Optional[Any]] = [None] * len(scenarios)
+    max_turns = max((len(sc.turns) for sc in scenarios), default=0)
+
+    # Synchronized turn-level batching across all scenarios (runs 50 multi-turn dialogs in ~3 vLLM batches!)
+    for t_idx in range(max_turns):
+        active_indices: List[int] = []
+        batch_items: List[Dict[str, Any]] = []
+        for s_idx, sc in enumerate(scenarios):
+            if t_idx >= len(sc.turns):
+                continue
+            turn = sc.turns[t_idx]
+            convo_lines_all[s_idx].append(f"USER: {turn['user']}")
+            delta_sym = [SymbolicConstraint.from_dict(c) for c in turn.get("delta_constraints", [])]
+            lifted = [(SymbolicField(f), v) for f, v in turn.get("lifted_exclusions", [])]
+            cur_cs = states[s_idx].update(ConstraintSet(symbolic=delta_sym), lifted_exclusions=lifted)
+            cache_key = (sc.scenario_id, t_idx)
+            batch_items.append(
+                {
+                    "conversation": "\n".join(convo_lines_all[s_idx]),
+                    "explicit_constraints": cur_cs,
+                    "precomputed_profile": profile_cache.get(cache_key) if profile_cache is not None else None,
+                    "top_k": 5,
+                }
+            )
+            active_indices.append(s_idx)
+
+        if batch_items:
+            res_list = pipeline.run_batch(batch_items)
+            for s_idx, res in zip(active_indices, res_list):
+                final_results[s_idx] = res
+                if profile_cache is not None:
+                    ck = (scenarios[s_idx].scenario_id, t_idx)
+                    if ck not in profile_cache:
+                        profile_cache[ck] = res.profile
+
     rows: List[Dict[str, Any]] = []
     with open(jsonl_path, "w", encoding="utf-8") as out_f:
-        for sc in scenarios:
-            state = SessionConstraintState()
-            convo_lines: List[str] = []
-            final_res = None
-            for turn in sc.turns:
-                convo_lines.append(f"USER: {turn['user']}")
-                delta_sym = [SymbolicConstraint.from_dict(c) for c in turn.get("delta_constraints", [])]
-                lifted = [(SymbolicField(f), v) for f, v in turn.get("lifted_exclusions", [])]
-                cur_cs = state.update(ConstraintSet(symbolic=delta_sym), lifted_exclusions=lifted)
-                final_res = pipeline.run_turn(
-                    conversation="\n".join(convo_lines),
-                    explicit_constraints=cur_cs,
-                    top_k=5,
-                )
-
+        for sc, final_res in zip(scenarios, final_results):
             assert final_res is not None
             gold_final = [SymbolicConstraint.from_dict(c) for c in sc.final_expected_constraints]
             m = evaluate_hardconst_record(
@@ -413,6 +452,7 @@ def run_multiturn_eval(
                 is_core_feasible=True,
                 optimal_relax_cost=sc.final_optimal_cost,
                 reported_relax_cost=(final_res.relaxation.total_cost if final_res.relaxation else 0.0),
+                relax_status=(final_res.relaxation.status if final_res.relaxation else "none"),
                 eval_k=5,
                 tau=config.min_valid_tau,
             )
@@ -472,9 +512,12 @@ def main() -> None:
     parser.add_argument("--cross-encoder", type=str, default="BAAI/bge-reranker-v2-m3")
     parser.add_argument("--no-cross-encoder", action="store_true")
     parser.add_argument("--sample", type=int, default=200, help="Samples per CRS dataset (0 = full 100%%)")
+    parser.add_argument("--batch-size", type=int, default=200, help="Batch size for continuous vLLM batching")
     parser.add_argument("--hardconst-n", type=int, default=500, help="Total CRS-HardConst single-turn queries")
     parser.add_argument("--calibrate-dev", type=int, default=250, help="Dev examples to fit QPP router (0=off)")
     parser.add_argument("--hardconst-e2e", action="store_true", help="Parse constraints with LLM instead of gold")
+    parser.add_argument("--also-hardconst-e2e", action="store_true", help="Also run end-to-end NL HardConst in same process")
+    parser.add_argument("--hardconst-e2e-n", type=int, default=120, help="Queries for --also-hardconst-e2e")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output-dir", type=str, default="experiments/pilot_runs")
     parser.add_argument("--no-resume", action="store_true")
@@ -570,35 +613,34 @@ def main() -> None:
                 freqs = sorted(collab.train_popularity(mid) for mid in kg.movies.keys())
                 tail_cutoff = freqs[int(0.80 * len(freqs))] if freqs else 0
                 zs_rows = []
+                bs = max(1, int(args.batch_size))
                 with open(jp, "w", encoding="utf-8") as zf:
-                    for orig_idx, rec in tqdm(sampled, desc=f"{ds}:zero_shot_llm", leave=False):
-                        ctx = "\n".join(rec.get("dialog", []))
-                        raw_t = rec.get("target", "")
-                        targets = [raw_t] if isinstance(raw_t, str) else list(raw_t)
-                        ctx_low = ctx.lower()
-                        target_in_ctx = any((re.sub(r"\s*\(\d{4}\)", "", str(t)).strip().lower() in ctx_low) for t in targets if str(t).strip())
-                        target_ids = [tid for t in targets for tid in kg.resolve_title(str(t))[:1]]
-                        is_tail = bool(target_ids and all(collab.train_popularity(tid) <= tail_cutoff for tid in target_ids))
-                        u0 = (llm_backend.usage.calls, llm_backend.usage.prompt_tokens, llm_backend.usage.completion_tokens, llm_backend.usage.total_latency_ms)
-                        titles = llm_backend.zero_shot_recommend(ctx, top_k=50)
-                        lat_ms = llm_backend.usage.total_latency_ms - u0[3]
-                        metrics = compute_ranking_metrics_for_item(titles, targets, ks=(1, 5, 10, 50), catalog_title_keys=catalog_title_keys)
-                        row = {
-                            "id": str(orig_idx),
-                            "targets": targets,
-                            "target_in_context": target_in_ctx,
-                            "is_tail_target": is_tail,
-                            "ranked_titles": titles[:10],
-                            "relaxation_triggered": False,
-                            "total_latency_ms": round(lat_ms, 2),
-                            "llm_usage": {
-                                "llm_calls": llm_backend.usage.calls - u0[0],
-                                "total_tokens": (llm_backend.usage.prompt_tokens - u0[1]) + (llm_backend.usage.completion_tokens - u0[2]),
-                            },
-                            "metrics": metrics,
-                        }
-                        zf.write(json.dumps(row, ensure_ascii=False) + "\n")
-                        zs_rows.append(row)
+                    for start in range(0, len(sampled), bs):
+                        chunk = sampled[start : start + bs]
+                        convs = ["\n".join(rec.get("dialog", [])) for _, rec in chunk]
+                        titles_batch, usages_batch = llm_backend.zero_shot_recommend_batch(convs, top_k=50)
+                        for (orig_idx, rec), ctx, titles, u in zip(chunk, convs, titles_batch, usages_batch):
+                            raw_t = rec.get("target", "")
+                            targets = [raw_t] if isinstance(raw_t, str) else list(raw_t)
+                            ctx_low = ctx.lower()
+                            target_in_ctx = any((re.sub(r"\s*\(\d{4}\)", "", str(t)).strip().lower() in ctx_low) for t in targets if str(t).strip())
+                            target_ids = [tid for t in targets for tid in kg.resolve_title(str(t))[:1]]
+                            is_tail = bool(target_ids and all(collab.train_popularity(tid) <= tail_cutoff for tid in target_ids))
+                            metrics = compute_ranking_metrics_for_item(titles, targets, ks=(1, 5, 10, 50), catalog_title_keys=catalog_title_keys)
+                            row = {
+                                "id": str(orig_idx),
+                                "targets": targets,
+                                "target_in_context": target_in_ctx,
+                                "is_tail_target": is_tail,
+                                "ranked_titles": titles[:10],
+                                "relaxation_triggered": False,
+                                "total_latency_ms": round(float(u.get("llm_latency_ms", 0.0)), 2),
+                                "llm_usage": u,
+                                "metrics": metrics,
+                            }
+                            zf.write(json.dumps(row, ensure_ascii=False) + "\n")
+                            zs_rows.append(row)
+                        zf.flush()
                 summ = aggregate_ranking_records(zs_rows)
                 with open(rdir / "summary.json", "w", encoding="utf-8") as sf:
                     json.dump(summ, sf, indent=2)
@@ -625,6 +667,7 @@ def main() -> None:
                 meta={**base_meta, "dataset": ds, "sample_size": len(sampled)},
                 profile_cache=profile_cache,
                 resume=not args.no_resume,
+                batch_size=args.batch_size,
             )
             run_paths[cfg_name] = jp
             summary_rows.append((cfg_name, summ))
@@ -694,13 +737,17 @@ def main() -> None:
             use_llm_stage2=(args.llm_engine != "rule"),
         )
 
+        # Filter configs meaningful for HardConst/MultiTurn (skip duplicate argos_ns_calibrated when argos_ns present)
+        hc_configs = [
+            c for c in args.configs
+            if c in PRESET_CONFIGS and not (c == "argos_ns_calibrated" and "argos_ns" in args.configs)
+        ]
+
         if "hardconst" in suites_to_run:
             hc_paths: Dict[str, Path] = {}
             hc_rows: List[Tuple[str, Dict[str, Any]]] = []
             hc_prof_cache: Dict[str, ProfileOutput] = {}
-            for cfg_name in args.configs:
-                if cfg_name not in PRESET_CONFIGS:
-                    continue
+            for cfg_name in hc_configs:
                 cfg = PRESET_CONFIGS[cfg_name]
                 jp, summ = run_hardconst_eval(
                     kg=kg,
@@ -713,6 +760,7 @@ def main() -> None:
                     meta={**base_meta, "dataset": "crs_hardconst_inspired"},
                     use_gold_constraints=not args.hardconst_e2e,
                     profile_cache=hc_prof_cache,
+                    batch_size=args.batch_size,
                 )
                 hc_paths[cfg_name] = jp
                 hc_rows.append((cfg_name, summ))
@@ -754,9 +802,8 @@ def main() -> None:
             (out_root / "hardconst" / "table_hardconst.tex").write_text(tex, encoding="utf-8")
 
         if "multiturn" in suites_to_run:
-            for cfg_name in args.configs:
-                if cfg_name not in PRESET_CONFIGS:
-                    continue
+            mt_prof_cache: Dict[Tuple[str, int], ProfileOutput] = {}
+            for cfg_name in hc_configs:
                 cfg = PRESET_CONFIGS[cfg_name]
                 _, summ = run_multiturn_eval(
                     kg=kg,
@@ -767,11 +814,69 @@ def main() -> None:
                     config=cfg,
                     run_dir=out_root / "multiturn" / cfg_name,
                     meta={**base_meta, "dataset": "crs_hardconst_multiturn"},
+                    profile_cache=mt_prof_cache,
                 )
                 print(
                     f"  [MT:{cfg_name:18s}] MacroPass={summ['macro_pass_rate']:.4f} "
                     f"CorePres={summ['core_preserved_rate']:.4f} | {summ['by_pattern']}"
                 )
+
+        if args.also_hardconst_e2e and not args.hardconst_e2e:
+            print("\n========== Running End-to-End Natural Language CRS-HardConst (LLM Extraction) ==========")
+            e2e_scale = args.hardconst_e2e_n / 500.0
+            e2e_counts = {
+                "C1_conjunctive": max(5, round(100 * e2e_scale)),
+                "C2_exclusion": max(5, round(90 * e2e_scale)),
+                "C3_multihop": max(5, round(80 * e2e_scale)),
+                "C4_overconstrained_soft": max(5, round(100 * e2e_scale)),
+                "C5_entity_conflict": max(5, round(80 * e2e_scale)),
+                "C6_core_infeasible": max(5, round(50 * e2e_scale)),
+            }
+            e2e_queries, _ = build_crs_hardconst_benchmark(
+                kg=kg,
+                seed=args.seed,
+                target_counts=e2e_counts,
+                num_multiturn=0,
+            )
+            e2e_prof_cache: Dict[str, ProfileOutput] = {}
+            e2e_paths: Dict[str, Path] = {}
+            e2e_rows: List[Tuple[str, Dict[str, Any]]] = []
+            for cfg_name in hc_configs:
+                cfg = PRESET_CONFIGS[cfg_name]
+                jp, summ = run_hardconst_eval(
+                    kg=kg,
+                    retriever=retriever,
+                    reranker=reranker,
+                    llm_backend=llm_backend,
+                    queries=e2e_queries,
+                    config=cfg,
+                    run_dir=out_root / "hardconst_e2e" / cfg_name,
+                    meta={**base_meta, "dataset": "crs_hardconst_inspired_e2e"},
+                    use_gold_constraints=False,
+                    profile_cache=e2e_prof_cache,
+                    batch_size=args.batch_size,
+                )
+                e2e_paths[cfg_name] = jp
+                e2e_rows.append((cfg_name, summ))
+                rc_s = f"{summ['overconstrained_mean_relax_cost']:.4f}" if summ["overconstrained_mean_relax_cost"] is not None else "   N/A"
+                og_s = f"{summ['overconstrained_mean_opt_gap']:.4f}" if summ["overconstrained_mean_opt_gap"] is not None else "   N/A"
+                print(
+                    f"  [HC-E2E:{cfg_name:14s}] SatCSR={summ['satisfiable_full_csr']:.4f} "
+                    f"CPR={summ['overall_core_preserved_rate']:.4f} "
+                    f"ZRR={summ['overconstrained_zrr']:.4f} "
+                    f"RelaxCost={rc_s} "
+                    f"OptGap={og_s} "
+                    f"InfeasOK={summ['core_infeasible_handled_rate']:.4f} "
+                    f"RelaxLat={summ['relax_latency_mean_ms']:.2f}ms"
+                )
+            if "argos_ns" in e2e_paths and "macs_style" in e2e_paths:
+                sig = compare_runs(
+                    e2e_paths["argos_ns"],
+                    e2e_paths["macs_style"],
+                    metrics=("full_csr", "core_preserved", "zrr", "relax_cost", "optimality_gap"),
+                )
+                with open(out_root / "hardconst_e2e" / "sig_argos_ns_vs_macs.json", "w") as f:
+                    json.dump(sig, f, indent=2)
 
 
 if __name__ == "__main__":
