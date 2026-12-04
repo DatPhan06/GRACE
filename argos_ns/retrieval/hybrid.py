@@ -170,7 +170,6 @@ class HybridRetriever:
         out_pool = pool_size if pool_size is not None else self.pool_size
         excl = set(exclude_ids or ())
         seen_set = set(seen_ids or ())
-        par_excl = excl | seen_set
 
         # 1. Semantic stream (Multi-query + immediate last-turn anchor, or single query for ablation)
         eff_queries = list(semantic_queries) if use_multi_query else list(semantic_queries[:1])
@@ -186,23 +185,23 @@ class HybridRetriever:
         active_sym = constraints.active_symbolic()
         con_list, con_exact_cnt = self._retrieve_structured_kg(active_sym, top_k=n_stream)
 
-        # 3. Collaborative stream (SBProjector + Dialogue-kNN + EASE^R/DirRidge + KG 2-hop)
+        # 3. Collaborative stream (3-Seed MV-SBNet + Dialogue-kNN + EASE^R/DirRidge + KG 2-hop)
         if enable_collab and (liked_movies or ((enable_dialogue_knn or enable_sb_projector) and dialog_text)):
             col_list, exemplars = self.collaborative.retrieve_with_exemplars(
                 liked_movies,
                 top_k=n_stream,
-                exclude_seeds=True,
+                exclude_seeds=False,
                 dialog_text=dialog_text,
-                exclude_ids=list(par_excl),
+                exclude_ids=list(excl),
                 enable_dialogue_knn=enable_dialogue_knn,
                 enable_sb_projector=enable_sb_projector,
             )
         else:
             col_list, exemplars = [], []
 
-        # 4. KG-Grounded Parametric World-Knowledge stream (zero extra LLM calls, 0% OOC, unseen only)
+        # 4. KG-Grounded Parametric World-Knowledge stream (zero extra LLM calls, 0% OOC)
         par_list = (
-            self._ground_parametric_candidates(parametric_candidates, par_excl)
+            self._ground_parametric_candidates(parametric_candidates, excl)
             if enable_parametric and parametric_candidates
             else []
         )
@@ -247,11 +246,16 @@ class HybridRetriever:
             for rank, (mid, _) in enumerate(stream_lists[s], start=1):
                 wrrf_scores[mid] += w / (rk + rank)
 
-        # Demote already-mentioned/seen movies behind unseen candidates (prevents 38% seen-movie pollution!)
+        # Softly discount already-mentioned movies (0.45x) rather than hard-banning them:
+        # promotes unseen movies to top ranks while preserving Recall@10/50 when the
+        # dialogue genuinely follows up on a previously discussed title!
+        for mid in list(wrrf_scores.keys()):
+            if mid in seen_set:
+                wrrf_scores[mid] *= 0.45
+
         ranked_ids = sorted(
             wrrf_scores.keys(),
             key=lambda mid: (
-                1 if mid in seen_set else 0,
                 -wrrf_scores[mid],
                 -(self.kg.movies[mid].imdb_rating or 0.0),
                 -self.kg.movies[mid].imdb_votes,

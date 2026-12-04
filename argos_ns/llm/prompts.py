@@ -19,13 +19,14 @@ Analyze the full conversation history to determine what movie best fits the user
       "priority": one of ["core", "soft", "optional"],
       "description": short human-readable predicate
     }
-  Operator & priority rules:
-    - Use op="all" when BOTH/ALL listed values must co-occur (e.g., "history and biography", "starring BOTH X and Y"); use op="hop2_collab" for "collaborators / co-stars / directors of X"; use op="not_in" for exclusions ("NO horror"); use op="max_mpaa" for age limits ("PG or G", "for kids").
-    - "core": non-negotiable/strictly insisted requirements ("strictly", "must", "insist", "not negotiable"), explicit exclusions (not_in), family/kids age safety limits (max_mpaa), explicitly requested director or 2-hop collaborator, OR primary genre WHEN combined with other explicit filters (multi-constraint request).
-    - "soft": year/decade bounds, IMDb rating thresholds, conjunctive co-star pairs ("starring BOTH X and Y"), or negotiable entity filters.
-    - "optional": runtime limits, studio, country, language, award mentions, "ideally/preferably" thresholds, OR a standalone casual genre preference in open-ended chat with no other explicit filters.
+  Operator & priority rules (FOLLOW STRICTLY):
+    - Use op="all" when BOTH/ALL listed values must co-occur (e.g., "history and biography", "starring BOTH X and Y"); use op="not_in" for exclusions ("NO horror"); use op="max_mpaa" for age limits ("PG or G", "G-rated", "for kids").
+    - For 2-hop collaborator requests: when the user asks for "actors who worked with director X", use field="director", op="hop2_collab", value=["X"]; when asking for "co-stars or directors of actor Y", use field="actor", op="hop2_collab", value=["Y"].
+    - "core": ONLY (a) explicit exclusions (op="not_in"), (b) age/family safety limits (op="max_mpaa"), (c) explicitly requested director (field="director") or 2-hop collaborator (op="hop2_collab"), (d) primary genre(s) when paired with explicit numeric/exclusion/entity filters in a structured request, OR (e) a constraint the user explicitly calls "strictly", "must", "insist", or "not negotiable".
+    - "soft": ALL year/decade bounds (field="year"), ALL IMDb rating thresholds (field="imdb_rating"), and ALL actor/co-star filters (field="actor", including "starring BOTH X and Y"). NEVER mark year, imdb_rating, or actor as "core" unless the user literally writes "strictly"/"insist"/"non-negotiable" specifically about that field.
+    - "optional": runtime limits, studio, country, language, award mentions, any constraint prefixed by "ideally"/"preferably", OR a casual genre mention in open-ended chat.
   Use ONLY canonical genres from this KG list when field="genre": {available_genres}.
-  STRICT RULE: Only extract a symbolic_constraint when the user explicitly filters or restricts by that attribute (e.g., "no horror", "after 2010", "for kids", "directed by Nolan", "IMDb over 7.5"). Do NOT fabricate strict symbolic filters from casual mentions or vague tastes (leave symbolic_constraints empty if no explicit constraint was stated).
+  STRICT EXTRACTION RULE: Only extract a symbolic_constraint when the user explicitly imposes a filter or restriction (e.g., "no horror", "after 2010", "rated PG or gentler", "directed by Nolan", "IMDb >= 7.5", "under 120 minutes", "starring BOTH A and B"). In casual open-ended chat where the user simply shares general tastes ("I generally like comedy and drama", "I love action movies") without quantitative bounds, exclusions, or strict filters, leave "symbolic_constraints" EMPTY [].
 - "semantic_constraints": list of open-world subjective/pragmatic constraints not expressible as KG columns (e.g. {"predicate": "uplifting happy ending", "negated": false, "priority": "soft"}). Leave empty if none.
 - "llm_weights": {"w_sem": float, "w_con": float, "w_col": float} summing to 1.0 (used only for the uncalibrated LLM-routing ablation).
 - "parametric_candidates": ordered list of up to 35 distinct real movie titles formatted as "Movie Title (Year)" that best match the user's conversation context, liked movies, @SUGGESTED_MOVIE/[SUGGESTED_MOVIE] clues, and any stated constraints (best match first). Unless the prompt asks about a movie the user already mentioned, prefer UNSEEN movies rather than repeating titles the user already watched.
@@ -89,7 +90,7 @@ Return ONLY the JSON object with "titles"."""
 
 GENERATIVE_REFINE_SYSTEM_PROMPT = """You are an expert Conversational Movie Recommender grounded in a curated Knowledge Graph catalog.
 Analyze the full conversation — paying special attention to the immediate target slot (@SUGGESTED_MOVIE or [SUGGESTED_MOVIE]), explicit clues in the last turns, liked movies, tone, era, active constraints, and the provided similar past conversations and collaborative catalog hints.
-Output a single valid JSON object: {"titles": ["Movie Title (Year)", ...]} with 50 distinct real movie titles ordered best-first.
+Output a single valid JSON object: {"titles": ["Movie Title (Year)", ...]} with {gen_k} distinct real movie titles ordered best-first.
 Rules:
 1. Combine strong collaborative hints (when they fit the dialogue!) WITH your own deep movie knowledge (franchises, sequels, actors, directors, era, mood).
 2. Strictly satisfy all listed Active Constraints if any are present.
@@ -108,7 +109,7 @@ Similar Past Conversations (collaborative taste calibration):
 Top Collaborative & KG-Verified Catalog Hints:
 {cf_hints}
 
-Return ONLY the JSON object {"titles": [...]} with 50 best-matching movies ordered best-first."""
+Return ONLY the JSON object {"titles": [...]} with {gen_k} best-matching movies ordered best-first."""
 
 
 def compute_prompt_bundle_hash() -> str:

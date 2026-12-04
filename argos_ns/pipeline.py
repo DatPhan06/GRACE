@@ -394,7 +394,6 @@ class ARGOSNSPipeline:
         """Ground Stage-6 Par+ titles strictly onto KG (0% OOC), enforce hard-constraint
         feasibility M_G(C*) (Theorem 2), and fuse with Stage-1 verified pool via sharp RRF.
         """
-        par_excl = excl_ids | seen_ids
         par_plus_ids: List[str] = []
         seen_p: Set[str] = set()
         for raw_t in raw_par_plus_titles:
@@ -402,7 +401,7 @@ class ARGOSNSPipeline:
             if not mids:
                 continue
             mid = mids[0]
-            if mid in seen_p or mid in par_excl:
+            if mid in seen_p or mid in excl_ids:
                 continue
             if allowed_hard_set is not None and mid not in allowed_hard_set:
                 continue
@@ -416,14 +415,17 @@ class ARGOSNSPipeline:
         for r, mid in enumerate(verified_ids[: max(k_out * 3, 150)], start=1):
             if allowed_hard_set is not None and mid not in allowed_hard_set:
                 continue
-            scores[mid] = scores.get(mid, 0.0) + 0.54 / (12.0 + r)
+            scores[mid] = scores.get(mid, 0.0) + 0.55 / (12.0 + r)
         for r, mid in enumerate(par_plus_ids, start=1):
-            scores[mid] = scores.get(mid, 0.0) + 0.46 / (10.0 + r)
+            scores[mid] = scores.get(mid, 0.0) + 0.45 / (10.0 + r)
+
+        for mid in list(scores.keys()):
+            if mid in seen_ids:
+                scores[mid] *= 0.45
 
         ranked = sorted(
             scores.keys(),
             key=lambda mid: (
-                1 if mid in seen_ids else 0,
                 -scores[mid],
                 -(self.kg.movies[mid].imdb_rating or 0.0),
                 -self.kg.movies[mid].imdb_votes,
@@ -473,26 +475,35 @@ class ARGOSNSPipeline:
                 if lm not in liked_movies:
                     liked_movies.append(lm)
 
-        # Resolve disliked movies to exclusion IDs
+        # Resolve explicit exclusions (never hard-ban casually parsed disliked titles; soft-demote them)
         excl_ids: Set[str] = set(exclude_ids or ())
+        disliked_ids: Set[str] = set()
         for dm in profile.disliked_movies:
-            excl_ids.update(self.kg.resolve_title(dm))
+            disliked_ids.update(self.kg.resolve_title(dm)[:1])
 
         # Enrich collaborative seeds with inline mentioned (YYYY) movies not in disliked set
-        for m_txt in re.findall(r"([A-Z][A-Za-z0-9':&\- ]{1,55}\(\d{4}\))", conversation):
-            cleaned = m_txt.strip()
+        inline_year_movies = [m.strip() for m in re.findall(r"([A-Z][A-Za-z0-9':&\- ]{1,55}\(\d{4}\))", conversation)]
+        for cleaned in inline_year_movies:
             if cleaned not in liked_movies:
                 mids = self.kg.resolve_title(cleaned)
-                if mids and mids[0] not in excl_ids:
+                if mids and mids[0] not in excl_ids and mids[0] not in disliked_ids:
                     liked_movies.append(cleaned)
 
-        # Track already-mentioned movies so standard CRS recommends UNSEEN movies first
-        # (unless the final recommender turn explicitly asks about a movie the seeker just watched)
-        seen_ids: Set[str] = set()
+        # Softly discount already-watched movies (unless the final turn follows up on a discussed movie)
+        seen_ids: Set[str] = set(disliked_ids)
         last_line = conversation.splitlines()[-1] if conversation.splitlines() else ""
-        asking_about_seen = bool(re.search(r"(?:how did you like|did you like|thought of)\s+[\"'`]*[\[@]suggested_movie", last_line, re.I))
+        asking_about_seen = bool(
+            re.search(
+                r"(?:how did you like|did you like|thought of|besides|first of|interesting|loved|liked|favorite|seen|watch(?:ed|ing)?)\b.*[\[@]suggested_movie"
+                r"|[\[@]suggested_movie.*\b(?:interesting|good|great|before|yet|already)",
+                last_line,
+                re.I,
+            )
+        )
         if explicit_constraints is None and not asking_about_seen:
-            for lm in liked_movies:
+            # Only softly discount explicitly tagged watched titles (explicit_liked_movies or inline YYYY mentions)
+            watched_refs = list(explicit_liked_movies or ()) + inline_year_movies
+            for lm in watched_refs:
                 seen_ids.update(self.kg.resolve_title(lm)[:1])
 
         # ------------------------------------------------------------------
@@ -684,6 +695,7 @@ class ARGOSNSPipeline:
                     cf_hint_titles=hint_titles,
                     exemplars=exem,
                     active_constraints=cons_strs,
+                    gen_k=(50 if k_out > 15 else 15),
                 )
                 final_ids = self._fuse_generative_refine(
                     verified_ids=verified_ids,
@@ -831,23 +843,32 @@ class ARGOSNSPipeline:
                     liked_movies.append(lm)
 
             excl_ids: Set[str] = set(it.get("exclude_ids") or ())
+            disliked_ids: Set[str] = set()
             for dm in prof.disliked_movies:
-                excl_ids.update(self.kg.resolve_title(dm))
+                disliked_ids.update(self.kg.resolve_title(dm)[:1])
             excl_ids_list.append(excl_ids)
 
             conv_str = str(it["conversation"])
-            for m_txt in re.findall(r"([A-Z][A-Za-z0-9':&\- ]{1,55}\(\d{4}\))", conv_str):
-                cleaned = m_txt.strip()
+            inline_year_movies = [m.strip() for m in re.findall(r"([A-Z][A-Za-z0-9':&\- ]{1,55}\(\d{4}\))", conv_str)]
+            for cleaned in inline_year_movies:
                 if cleaned not in liked_movies:
                     mids = self.kg.resolve_title(cleaned)
-                    if mids and mids[0] not in excl_ids:
+                    if mids and mids[0] not in excl_ids and mids[0] not in disliked_ids:
                         liked_movies.append(cleaned)
 
-            seen_ids: Set[str] = set()
+            seen_ids: Set[str] = set(disliked_ids)
             last_line = conv_str.splitlines()[-1] if conv_str.splitlines() else ""
-            asking_about_seen = bool(re.search(r"(?:how did you like|did you like|thought of)\s+[\"'`]*[\[@]suggested_movie", last_line, re.I))
+            asking_about_seen = bool(
+                re.search(
+                    r"(?:how did you like|did you like|thought of|besides|first of|interesting|loved|liked|favorite|seen|watch(?:ed|ing)?)\b.*[\[@]suggested_movie"
+                    r"|[\[@]suggested_movie.*\b(?:interesting|good|great|before|yet|already)",
+                    last_line,
+                    re.I,
+                )
+            )
             if explicit_cs is None and not asking_about_seen:
-                for lm in liked_movies:
+                watched_refs = list(it.get("explicit_liked_movies") or ()) + inline_year_movies
+                for lm in watched_refs:
                     seen_ids.update(self.kg.resolve_title(lm)[:1])
             seen_ids_list.append(seen_ids)
 
@@ -1076,7 +1097,7 @@ class ARGOSNSPipeline:
                 for i in range(n)
             ]
             gr_idx: List[int] = []
-            gr_payloads: List[Tuple[str, Sequence[str], Sequence[Tuple[str, str]], Sequence[str]]] = []
+            gr_payloads: List[Tuple[Any, ...]] = []
             for i in range(n):
                 v_ids = verified_ids_list[i]
                 rr_i = relax_results[i]
@@ -1096,7 +1117,7 @@ class ARGOSNSPipeline:
                         else []
                     )
                     gr_idx.append(i)
-                    gr_payloads.append((str(items[i]["conversation"]), hint_titles, exem, cons_strs))
+                    gr_payloads.append((str(items[i]["conversation"]), hint_titles, exem, cons_strs, 50 if k_outs[i] > 15 else 15))
             if gr_payloads:
                 t_gr = time.perf_counter()
                 titles_batch, gr_usages = self.llm.generative_refine_batch(gr_payloads)

@@ -103,9 +103,13 @@ def evaluate_symbolic_constraint(
 
         if op == SymbolicOp.HOP2_COLLAB and field in (SymbolicField.DIRECTOR, SymbolicField.ACTOR):
             role = "director" if field == SymbolicField.DIRECTOR else "actor"
+            alt_role = "actor" if role == "director" else "director"
             union_ids = set()
             for rv in raw_vals:
-                union_ids.update(kg.movies_by_collaborators_of(rv, entity_role=role))
+                found = kg.movies_by_collaborators_of(rv, entity_role=role)
+                if not found:
+                    found = kg.movies_by_collaborators_of(rv, entity_role=alt_role)
+                union_ids.update(found)
             return frozenset(union_ids)
 
         if op == SymbolicOp.EQ:
@@ -189,23 +193,23 @@ def is_binding_constraint_set(
     force_hard: bool = False,
 ) -> bool:
     """Determine whether extracted symbolic constraints represent a binding hard filter
-    (enforced deterministically via Stage 4a + Stage 5 B&B) vs. a casual single-attribute
-    open-chat preference (soft-boosted via KG retrieval without destructive catalog pruning).
+    (enforced deterministically via Stage 4a + Stage 5 B&B) vs. casual open-chat
+    preferences (soft-boosted via KG retrieval without destructive catalog pruning).
 
     Guarantees Theorem 2 (Core Inviolability): ANY CORE constraint, explicit exclusion
     (NOT_IN), safety cap (MAX_MPAA), conjunctive AND (ALL), 2-hop relational constraint
-    (HOP2_COLLAB), multi-constraint query (|C_sym| >= 2), or benchmark-explicit constraint
-    set ALWAYS triggers strict deterministic Stage 4a verification.
+    (HOP2_COLLAB), structured multi-constraint query (|C_sym| >= 3), or explicit
+    benchmark/session constraint set ALWAYS triggers strict Stage 4a verification.
     """
     if not active_sym:
         return False
-    if force_hard or len(active_sym) >= 2:
+    if force_hard or len(active_sym) >= 3:
         return True
-    c = active_sym[0]
-    if c.priority == PriorityTier.CORE:
-        return True
-    if c.op in (SymbolicOp.NOT_IN, SymbolicOp.MAX_MPAA, SymbolicOp.ALL, SymbolicOp.HOP2_COLLAB):
-        return True
+    for c in active_sym:
+        if c.priority == PriorityTier.CORE:
+            return True
+        if c.op in (SymbolicOp.NOT_IN, SymbolicOp.MAX_MPAA, SymbolicOp.ALL, SymbolicOp.HOP2_COLLAB):
+            return True
     return False
 
 

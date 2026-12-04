@@ -603,6 +603,7 @@ class LocalLLMBackend:
         cf_hint_titles: Sequence[str],
         exemplars: Sequence[Tuple[str, str]] = (),
         active_constraints: Sequence[str] = (),
+        gen_k: int = 50,
     ) -> Tuple[str, str]:
         ex_s = (
             "\n".join(f'- "{snip}" -> {title}' for snip, title in exemplars[:2])
@@ -611,13 +612,15 @@ class LocalLLMBackend:
         )
         cf_s = ", ".join(cf_hint_titles[:15]) if cf_hint_titles else "None"
         cons_s = "; ".join(active_constraints) if active_constraints else "None"
+        sys_p = GENERATIVE_REFINE_SYSTEM_PROMPT.replace("{gen_k}", str(gen_k))
         usr_p = (
             GENERATIVE_REFINE_USER_PROMPT.replace("{conversation}", conversation[-2000:])
             .replace("{constraints_block}", cons_s)
             .replace("{exemplars_block}", ex_s)
             .replace("{cf_hints}", cf_s)
+            .replace("{gen_k}", str(gen_k))
         )
-        return GENERATIVE_REFINE_SYSTEM_PROMPT, usr_p
+        return sys_p, usr_p
 
     @staticmethod
     def _parse_titles_raw(raw: str) -> List[str]:
@@ -633,26 +636,32 @@ class LocalLLMBackend:
         cf_hint_titles: Sequence[str],
         exemplars: Sequence[Tuple[str, str]] = (),
         active_constraints: Sequence[str] = (),
+        gen_k: int = 50,
         temperature: Optional[float] = None,
         seed: Optional[int] = None,
     ) -> List[str]:
         sys_p, usr_p = self._build_generative_refine_prompt(
-            conversation, cf_hint_titles, exemplars, active_constraints
+            conversation, cf_hint_titles, exemplars, active_constraints, gen_k=gen_k
         )
-        raw = self.generate_text(sys_p, usr_p, max_new_tokens=1024, temperature=temperature, seed=seed)
+        max_toks = 1024 if gen_k > 20 else 384
+        raw = self.generate_text(sys_p, usr_p, max_new_tokens=max_toks, temperature=temperature, seed=seed)
         return self._parse_titles_raw(raw)
 
     def generative_refine_batch(
         self,
-        items: Sequence[Tuple[str, Sequence[str], Sequence[Tuple[str, str]], Sequence[str]]],
+        items: Sequence[Tuple[Any, ...]],
         temperature: Optional[float] = None,
         seed: Optional[int] = None,
     ) -> Tuple[List[List[str]], List[Dict[str, Any]]]:
-        prompts = [
-            self._build_generative_refine_prompt(conv, hints, exems, cons)
-            for conv, hints, exems, cons in items
-        ]
-        raws, usages = self.generate_batch(prompts, max_new_tokens=1024, temperature=temperature, seed=seed)
+        prompts = []
+        max_gen_k = 15
+        for item in items:
+            conv, hints, exems, cons = item[0], item[1], item[2], item[3]
+            gk = int(item[4]) if len(item) > 4 else 50
+            max_gen_k = max(max_gen_k, gk)
+            prompts.append(self._build_generative_refine_prompt(conv, hints, exems, cons, gen_k=gk))
+        max_toks = 1024 if max_gen_k > 20 else 384
+        raws, usages = self.generate_batch(prompts, max_new_tokens=max_toks, temperature=temperature, seed=seed)
         return [self._parse_titles_raw(r) for r in raws], usages
 
 
@@ -807,6 +816,7 @@ class RuleBasedFallbackBackend:
         cf_hint_titles: Sequence[str],
         exemplars: Sequence[Tuple[str, str]] = (),
         active_constraints: Sequence[str] = (),
+        gen_k: int = 50,
         temperature: Optional[float] = None,
         seed: Optional[int] = None,
     ) -> List[str]:
@@ -814,7 +824,7 @@ class RuleBasedFallbackBackend:
 
     def generative_refine_batch(
         self,
-        items: Sequence[Tuple[str, Sequence[str], Sequence[Tuple[str, str]], Sequence[str]]],
+        items: Sequence[Tuple[Any, ...]],
         temperature: Optional[float] = None,
         seed: Optional[int] = None,
     ) -> Tuple[List[List[str]], List[Dict[str, Any]]]:

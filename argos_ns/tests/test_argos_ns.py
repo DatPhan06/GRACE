@@ -324,13 +324,21 @@ def test_tier_gated_verifier_preserves_core_and_soft_recall(inspired_kg: Knowled
         symbolic=[
             SymbolicConstraint(SymbolicField.GENRE, SymbolicOp.IN, ("action",), PriorityTier.SOFT),
             SymbolicConstraint(SymbolicField.YEAR, SymbolicOp.GTE, 2005, PriorityTier.SOFT),
+            SymbolicConstraint(SymbolicField.IMDB_RATING, SymbolicOp.GTE, 7.0, PriorityTier.SOFT),
         ]
     )
     rep_multi = ver.verify(sample_pool, multi_cs, tier_gated=True, force_hard=False)
     assert rep_multi.hard_enforced is True
     for m in rep_multi.approved_ids:
         node = inspired_kg.movies[m]
-        assert "action" in node.genres and (node.year is not None and node.year >= 2005)
+        assert "action" in node.genres and (node.year is not None and node.year >= 2005) and (node.imdb_rating is not None and node.imdb_rating >= 7.0)
+
+    # Case 3: 2-hop collaborator role fallback (director passed in actor field resolves cleanly)
+    top_dir = next(d for d, s in inspired_kg.by_director.items() if len(s) >= 5 and d not in inspired_kg.by_actor)
+    c_hop_mis = SymbolicConstraint(SymbolicField.ACTOR, SymbolicOp.HOP2_COLLAB, (top_dir,), PriorityTier.CORE)
+    c_hop_ok = SymbolicConstraint(SymbolicField.DIRECTOR, SymbolicOp.HOP2_COLLAB, (top_dir,), PriorityTier.CORE)
+    assert evaluate_symbolic_constraint(inspired_kg, c_hop_mis) == evaluate_symbolic_constraint(inspired_kg, c_hop_ok)
+    assert len(evaluate_symbolic_constraint(inspired_kg, c_hop_ok)) > 0
 
 
 def test_generative_refine_strictly_respects_theorem2_hard_set(inspired_kg: KnowledgeGraphEngine) -> None:
