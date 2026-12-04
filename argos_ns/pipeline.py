@@ -7,6 +7,7 @@ and exclusion reversal) for direct multi-turn comparison against MACS (2026).
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -44,6 +45,7 @@ class PipelineConfig:
     router_mode: str = "qpp_zeroshot"       # fixed | llm | qpp_zeroshot | qpp_calibrated
     use_multi_query: bool = True
     enable_collab: bool = True
+    enable_parametric: bool = True          # KG-grounded parametric world-knowledge stream
     verifier_mode: str = "neuro_symbolic"   # none | pure_llm | symbolic_only | neuro_symbolic
     relaxation_mode: str = "exact_bnb"      # none | pure_llm | static_macs | exact_bnb
     reranker_mode: str = "decoupled"        # none | stage1_only | llm_only | decoupled
@@ -59,6 +61,7 @@ class PipelineConfig:
             "router_mode": self.router_mode,
             "use_multi_query": self.use_multi_query,
             "enable_collab": self.enable_collab,
+            "enable_parametric": self.enable_parametric,
             "verifier_mode": self.verifier_mode,
             "relaxation_mode": self.relaxation_mode,
             "reranker_mode": self.reranker_mode,
@@ -77,6 +80,7 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         router_mode="qpp_zeroshot",
         use_multi_query=True,
         enable_collab=True,
+        enable_parametric=True,
         verifier_mode="neuro_symbolic",
         relaxation_mode="exact_bnb",
         reranker_mode="decoupled",
@@ -86,6 +90,7 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         router_mode="qpp_calibrated",
         use_multi_query=True,
         enable_collab=True,
+        enable_parametric=True,
         verifier_mode="neuro_symbolic",
         relaxation_mode="exact_bnb",
         reranker_mode="decoupled",
@@ -95,6 +100,7 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         router_mode="fixed",
         use_multi_query=False,
         enable_collab=True,
+        enable_parametric=False,
         verifier_mode="none",
         relaxation_mode="none",
         reranker_mode="llm_only",
@@ -104,6 +110,7 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         router_mode="fixed",
         use_multi_query=False,
         enable_collab=True,
+        enable_parametric=False,
         verifier_mode="none",
         relaxation_mode="none",
         reranker_mode="llm_only",
@@ -114,6 +121,7 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         router_mode="llm",
         use_multi_query=True,
         enable_collab=True,
+        enable_parametric=False,
         verifier_mode="pure_llm",
         relaxation_mode="pure_llm",
         reranker_mode="decoupled",
@@ -123,11 +131,16 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         router_mode="fixed",
         use_multi_query=False,
         enable_collab=True,
+        enable_parametric=False,
         verifier_mode="symbolic_only",
         relaxation_mode="static_macs",
         reranker_mode="decoupled",
     ),
     # Leave-one-out Ablations
+    "ablation_no_parametric": PipelineConfig(
+        name="ablation_no_parametric",
+        enable_parametric=False,
+    ),
     "ablation_no_multiquery": PipelineConfig(
         name="ablation_no_multiquery",
         use_multi_query=False,
@@ -350,6 +363,14 @@ class ARGOSNSPipeline:
         for dm in profile.disliked_movies:
             excl_ids.update(self.kg.resolve_title(dm))
 
+        # Enrich collaborative seeds with inline mentioned (YYYY) movies not in disliked set
+        for m_txt in re.findall(r"([A-Z][A-Za-z0-9':&\- ]{1,55}\(\d{4}\))", conversation):
+            cleaned = m_txt.strip()
+            if cleaned not in liked_movies:
+                mids = self.kg.resolve_title(cleaned)
+                if mids and mids[0] not in excl_ids:
+                    liked_movies.append(cleaned)
+
         # ------------------------------------------------------------------
         # Stage 2 & 3: Parallel Multi-Stream Hybrid Retrieval + Dynamic WRRF
         # ------------------------------------------------------------------
@@ -361,6 +382,8 @@ class ARGOSNSPipeline:
             exclude_ids=list(excl_ids),
             use_multi_query=self.config.use_multi_query,
             enable_collab=self.config.enable_collab,
+            parametric_candidates=profile.parametric_candidates,
+            enable_parametric=self.config.enable_parametric,
             pool_size=self.config.pool_size,
         )
         stage_ms["retrieval"] = ret_out.latency_ms
@@ -479,15 +502,18 @@ class ARGOSNSPipeline:
                     allowed = relax_result.matched_ids - excl_ids
                     sem_ranks = {mid: r for r, (mid, _) in enumerate(ret_out.stream_lists.get("sem", ()), start=1)}
                     col_ranks = {mid: r for r, (mid, _) in enumerate(ret_out.stream_lists.get("col", ()), start=1)}
+                    par_ranks = {mid: r for r, (mid, _) in enumerate(ret_out.stream_lists.get("par", ()), start=1)}
                     rrf_k = self.retriever.rrf_k
-                    w_sem = ret_out.weights.get("sem", 0.4)
-                    w_col = ret_out.weights.get("col", 0.3)
+                    w_sem = ret_out.weights.get("sem", 0.25)
+                    w_col = ret_out.weights.get("col", 0.25)
+                    w_par = ret_out.weights.get("par", 0.35)
 
                     def _relaxed_rank_key(mid: str) -> Tuple[float, float, int]:
                         node = self.kg.movies[mid]
                         s_rrf = (w_sem / (rrf_k + sem_ranks[mid])) if mid in sem_ranks else 0.0
                         c_rrf = (w_col / (rrf_k + col_ranks[mid])) if mid in col_ranks else 0.0
-                        return (s_rrf + c_rrf, node.imdb_rating or 0.0, node.imdb_votes)
+                        p_rrf = (w_par / (20 + par_ranks[mid])) if mid in par_ranks else 0.0
+                        return (s_rrf + c_rrf + p_rrf, node.imdb_rating or 0.0, node.imdb_votes)
 
                     verified_ids = sorted(allowed, key=_relaxed_rank_key, reverse=True)[: self.config.pool_size]
 
@@ -635,6 +661,14 @@ class ARGOSNSPipeline:
                 excl_ids.update(self.kg.resolve_title(dm))
             excl_ids_list.append(excl_ids)
 
+            conv_str = str(it["conversation"])
+            for m_txt in re.findall(r"([A-Z][A-Za-z0-9':&\- ]{1,55}\(\d{4}\))", conv_str):
+                cleaned = m_txt.strip()
+                if cleaned not in liked_movies:
+                    mids = self.kg.resolve_title(cleaned)
+                    if mids and mids[0] not in excl_ids:
+                        liked_movies.append(cleaned)
+
             ret_out = self.retriever.retrieve(
                 semantic_queries=prof.semantic_queries or [prof.user_preferences],
                 constraints=active_cs,
@@ -643,6 +677,8 @@ class ARGOSNSPipeline:
                 exclude_ids=list(excl_ids),
                 use_multi_query=self.config.use_multi_query,
                 enable_collab=self.config.enable_collab,
+                parametric_candidates=prof.parametric_candidates,
+                enable_parametric=self.config.enable_parametric,
                 pool_size=self.config.pool_size,
             )
             ret_outs.append(ret_out)
@@ -810,15 +846,18 @@ class ARGOSNSPipeline:
                     ret_out = ret_outs[i]
                     sem_ranks = {mid: r for r, (mid, _) in enumerate(ret_out.stream_lists.get("sem", ()), start=1)}
                     col_ranks = {mid: r for r, (mid, _) in enumerate(ret_out.stream_lists.get("col", ()), start=1)}
+                    par_ranks = {mid: r for r, (mid, _) in enumerate(ret_out.stream_lists.get("par", ()), start=1)}
                     rrf_k = self.retriever.rrf_k
-                    w_sem = ret_out.weights.get("sem", 0.4)
-                    w_col = ret_out.weights.get("col", 0.3)
+                    w_sem = ret_out.weights.get("sem", 0.25)
+                    w_col = ret_out.weights.get("col", 0.25)
+                    w_par = ret_out.weights.get("par", 0.35)
 
                     def _rk(mid: str) -> Tuple[float, float, int]:
                         node = self.kg.movies[mid]
                         s_rrf = (w_sem / (rrf_k + sem_ranks[mid])) if mid in sem_ranks else 0.0
                         c_rrf = (w_col / (rrf_k + col_ranks[mid])) if mid in col_ranks else 0.0
-                        return (s_rrf + c_rrf, node.imdb_rating or 0.0, node.imdb_votes)
+                        p_rrf = (w_par / (20 + par_ranks[mid])) if mid in par_ranks else 0.0
+                        return (s_rrf + c_rrf + p_rrf, node.imdb_rating or 0.0, node.imdb_votes)
 
                     verified_ids_list[i] = sorted(allowed, key=_rk, reverse=True)[: self.config.pool_size]
 
@@ -826,7 +865,7 @@ class ARGOSNSPipeline:
                 verified_ids_list[i] = list(cand_ids_list[i])
 
         # ------------------------------------------------------------------
-        # Stage 6: Two-Stage Decoupled Reranking (Stage 1 CE + Batched Stage 2 LLM)
+        # Stage 6: Flat-Batched Stage-1 BF16 Cross-Encoder + Batched Stage-2 LLM
         # ------------------------------------------------------------------
         k_outs = [int(it.get("top_k") or self.config.top_k) for it in items]
         stage1_kept_list: List[List[str]] = [[] for _ in range(n)]
@@ -836,37 +875,33 @@ class ARGOSNSPipeline:
         s2_idx: List[int] = []
         s2_payloads: List[Tuple[str, str, Sequence[Any], int]] = []
 
-        for i in range(n):
-            v_ids = verified_ids_list[i]
-            k_out = k_outs[i]
-            prof = profiles[i]
-            assert prof is not None
-
-            if self.config.reranker_mode == "none" or not v_ids:
-                final_ids_list[i] = v_ids[:k_out]
-                continue
-
-            if self.config.reranker_mode == "stage1_only":
-                kept, _, ms1 = self.reranker.rerank_stage1(prof.user_preferences, v_ids, top_k=k_out)
-                stage1_kept_list[i] = kept
-                final_ids_list[i] = kept[:k_out]
-                s1_ms_list[i] = ms1
-                continue
-
+        if self.config.reranker_mode == "none":
+            for i in range(n):
+                final_ids_list[i] = verified_ids_list[i][: k_outs[i]]
+        else:
             force_ce = False if self.config.reranker_mode == "llm_only" else None
-            kept, _, ms1 = self.reranker.rerank_stage1(
-                prof.user_preferences, v_ids, top_k=k_out, force_cross_encoder=force_ce
+            s1_queries = [profiles[i].user_preferences for i in range(n)]  # type: ignore[union-attr]
+            stage1_kept_list, _, s1_ms_list = self.reranker.rerank_stage1_batch(
+                queries=s1_queries,
+                candidate_lists=verified_ids_list,
+                top_ks=k_outs,
+                force_cross_encoder=force_ce,
             )
-            stage1_kept_list[i] = kept
-            s1_ms_list[i] = ms1
-
-            want_s2 = (self.config.reranker_mode == "llm_only") or self.reranker.use_llm_stage2
-            if not want_s2 or self.reranker.llm_backend is None or len(kept) <= 1:
-                final_ids_list[i] = kept[:k_out]
-            else:
-                shortlist_nodes = [self.kg.movies[mid] for mid in kept[: self.reranker.stage2_window]]
-                s2_idx.append(i)
-                s2_payloads.append((str(items[i]["conversation"]), prof.user_preferences, shortlist_nodes, len(shortlist_nodes)))
+            for i in range(n):
+                kept = stage1_kept_list[i]
+                k_out = k_outs[i]
+                prof = profiles[i]
+                assert prof is not None
+                if self.config.reranker_mode == "stage1_only" or not kept:
+                    final_ids_list[i] = kept[:k_out]
+                    continue
+                want_s2 = (self.config.reranker_mode == "llm_only") or self.reranker.use_llm_stage2
+                if not want_s2 or self.reranker.llm_backend is None or len(kept) <= 1:
+                    final_ids_list[i] = kept[:k_out]
+                else:
+                    shortlist_nodes = [self.kg.movies[mid] for mid in kept[: self.reranker.stage2_window]]
+                    s2_idx.append(i)
+                    s2_payloads.append((str(items[i]["conversation"]), prof.user_preferences, shortlist_nodes, len(shortlist_nodes)))
 
         s2_ms_list: List[float] = [0.0] * n
         if s2_payloads:

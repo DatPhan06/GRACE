@@ -24,9 +24,10 @@ Analyze the user's conversation history (focusing strictly on the SEEKER/USER pr
     - "soft": exact year/decade bounds, IMDb thresholds, runtime limits, conjunctive actor/director filters, or secondary entity filters.
     - "optional": studio, country, language, or award mentions.
   Use ONLY canonical genres from this KG list when field="genre": {available_genres}.
-  Do NOT invent symbolic constraints that the user did not state (leave list empty if user only mentions liked movies or vague moods).
+  STRICT RULE: Only extract a symbolic_constraint when the user explicitly filters or restricts by that attribute (e.g., "no horror", "after 2010", "for kids", "directed by Nolan", "IMDb over 7.5"). Do NOT fabricate strict symbolic filters from casual mentions or vague tastes (leave symbolic_constraints empty if no explicit constraint was stated).
 - "semantic_constraints": list of open-world subjective/pragmatic constraints not expressible as KG columns (e.g. {"predicate": "uplifting happy ending", "negated": false, "priority": "soft"}). Leave empty if none.
 - "llm_weights": {"w_sem": float, "w_con": float, "w_col": float} summing to 1.0 (used only for the uncalibrated LLM-routing ablation).
+- "parametric_candidates": ordered list of up to 35 distinct real movie titles formatted as "Movie Title (Year)" that best satisfy the user's conversation context, liked movies, tone, and any stated constraints (best match first).
 
 Return ONLY raw JSON without markdown fences or extra text."""
 

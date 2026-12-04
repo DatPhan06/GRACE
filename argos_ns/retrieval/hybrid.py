@@ -127,6 +127,25 @@ class HybridRetriever:
         scored.sort(key=lambda kv: -kv[1])
         return scored[:top_k], exact_cnt
 
+    def _ground_parametric_candidates(
+        self,
+        parametric_candidates: Sequence[str],
+        exclude_ids: set,
+    ) -> List[Tuple[str, float]]:
+        """Ground LLM parametric candidate titles strictly onto KG movie IDs (0.0% OOC)."""
+        grounded: List[Tuple[str, float]] = []
+        seen: set = set()
+        for rank, raw_title in enumerate(parametric_candidates, start=1):
+            mids = self.kg.resolve_title(str(raw_title))
+            if not mids:
+                continue
+            mid = mids[0]
+            if mid in seen or mid in exclude_ids:
+                continue
+            seen.add(mid)
+            grounded.append((mid, float(1.0 / (10.0 + rank))))
+        return grounded
+
     def retrieve(
         self,
         semantic_queries: Sequence[str],
@@ -136,6 +155,8 @@ class HybridRetriever:
         exclude_ids: Optional[Sequence[str]] = None,
         use_multi_query: bool = True,
         enable_collab: bool = True,
+        parametric_candidates: Sequence[str] = (),
+        enable_parametric: bool = True,
         pool_size: Optional[int] = None,
     ) -> HybridRetrievalOutput:
         t0 = time.perf_counter()
@@ -151,10 +172,17 @@ class HybridRetriever:
         active_sym = constraints.active_symbolic()
         con_list, con_exact_cnt = self._retrieve_structured_kg(active_sym, top_k=n_stream)
 
-        # 3. Collaborative stream (KG 2-hop creator expansion + train-split CF)
+        # 3. Collaborative stream (Directed CF + KG 2-hop creator expansion + symmetric PPMI)
         col_list = (
             self.collaborative.retrieve(liked_movies, top_k=n_stream, exclude_seeds=True)
             if enable_collab and liked_movies
+            else []
+        )
+
+        # 4. KG-Grounded Parametric World-Knowledge stream (zero extra LLM calls, 0% OOC)
+        par_list = (
+            self._ground_parametric_candidates(parametric_candidates, excl)
+            if enable_parametric and parametric_candidates
             else []
         )
 
@@ -164,7 +192,7 @@ class HybridRetriever:
             con_list = [(m, s) for m, s in con_list if m not in excl]
             col_list = [(m, s) for m, s in col_list if m not in excl]
 
-        stream_lists = {"sem": sem_list, "con": con_list, "col": col_list}
+        stream_lists = {"sem": sem_list, "con": con_list, "col": col_list, "par": par_list}
 
         # Compute scale-invariant unsupervised QPP signals per stream
         catalog_sz = len(self.kg.movies)
@@ -184,6 +212,7 @@ class HybridRetriever:
             num_symbolic_constraints=len(active_sym),
             num_seed_movies=len(liked_movies),
             num_semantic_queries=len(eff_queries),
+            num_parametric=len(par_list),
             llm_weights=llm_weights,
         )
 
@@ -193,8 +222,10 @@ class HybridRetriever:
             w = weights[s]
             if w <= 1e-9:
                 continue
+            # Use tighter k=20 for high-precision grounded parametric stream so top LLM hits stay crisp
+            rk = 20 if s == "par" else self.rrf_k
             for rank, (mid, _) in enumerate(stream_lists[s], start=1):
-                wrrf_scores[mid] += w / (self.rrf_k + rank)
+                wrrf_scores[mid] += w / (rk + rank)
 
         ranked_ids = sorted(
             wrrf_scores.keys(),
@@ -209,8 +240,8 @@ class HybridRetriever:
         trace = [
             (
                 f"HybridRetriever({self.router.mode}): "
-                f"w=(sem={weights['sem']:.2f}, con={weights['con']:.2f}, col={weights['col']:.2f}) | "
-                f"counts=(sem={len(sem_list)}, con={len(con_list)}, col={len(col_list)}) -> "
+                f"w=(sem={weights['sem']:.2f}, con={weights['con']:.2f}, col={weights['col']:.2f}, par={weights['par']:.2f}) | "
+                f"counts=(sem={len(sem_list)}, con={len(con_list)}, col={len(col_list)}, par={len(par_list)}) -> "
                 f"pool={len(ranked_ids)} ({elapsed_ms:.1f}ms)"
             )
         ]

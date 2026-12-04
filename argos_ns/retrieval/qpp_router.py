@@ -14,7 +14,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from scipy.optimize import minimize
 
-STREAMS = ("sem", "con", "col")
+STREAMS = ("sem", "con", "col", "par")
 
 
 @dataclass(frozen=True)
@@ -84,6 +84,11 @@ def compute_stream_signals(
         # Also blend mild top_gap from satisfaction ratio tiers
         sharpness = 0.70 * max(0.0, min(1.0, selectivity)) + 0.30 * max(top_gap, 0.25)
         nqc = float(selectivity)  # store selectivity in nqc slot for router features
+    elif stream_name == "par":
+        # KG-grounded parametric world-knowledge stream: richness scales with grounded coverage
+        par_cov = min(1.0, n / 25.0)
+        sharpness = 0.65 * par_cov + 0.35 * top_gap
+        coverage = par_cov
     else:
         sharpness = 0.45 * min(1.0, nqc) + 0.35 * top_gap + 0.20 * (1.0 - norm_entropy)
 
@@ -100,21 +105,29 @@ def compute_stream_signals(
     )
 
 
+def _get_signal(signals: Dict[str, StreamSignals], name: str) -> StreamSignals:
+    if name in signals:
+        return signals[name]
+    return StreamSignals(stream=name, count=0, nqc=0.0, top_gap=0.0, entropy=1.0, coverage=0.0, signal_strength=0.0)
+
+
 def extract_feature_vector(
     signals: Dict[str, StreamSignals],
     num_symbolic_constraints: int,
     num_seed_movies: int,
     num_semantic_queries: int,
+    num_parametric: int = 0,
 ) -> np.ndarray:
-    """Build compact per-stream feature matrix F of shape (3, 7) for calibrated routing."""
-    feats = np.zeros((3, 7), dtype=np.float64)
+    """Build compact per-stream feature matrix F of shape (4, 7) for calibrated routing."""
+    feats = np.zeros((len(STREAMS), 7), dtype=np.float64)
     query_cues = [
         min(1.0, num_semantic_queries / 3.0),
         min(1.0, num_symbolic_constraints / 3.0),
         min(1.0, num_seed_movies / 3.0),
+        min(1.0, num_parametric / 25.0),
     ]
     for i, name in enumerate(STREAMS):
-        sig = signals[name]
+        sig = _get_signal(signals, name)
         feats[i] = [
             1.0,                        # stream bias
             1.0 if sig.count > 0 else 0.0,
@@ -128,8 +141,8 @@ def extract_feature_vector(
 
 
 class QPPRouter:
-    """Adaptive WRRF weight router supporting 4 comparable experimental modes:
-      - 'fixed': GRACE static weights (0.40, 0.35, 0.25)
+    """Adaptive 4-Stream WRRF weight router supporting 4 comparable experimental modes:
+      - 'fixed': GRACE static 3-stream weights (0.40, 0.35, 0.25, 0.0)
       - 'llm': ARGOS-v1 raw LLM-predicted weights
       - 'qpp_zeroshot': Zero-shot QPP/Entropy-gated weights (no calibration needed)
       - 'qpp_calibrated': Regularized 9-parameter shared-feature softmax router with
@@ -139,15 +152,15 @@ class QPPRouter:
     def __init__(
         self,
         mode: str = "qpp_zeroshot",
-        base_prior: Tuple[float, float, float] = (0.40, 0.30, 0.30),
+        base_prior: Tuple[float, float, float, float] = (0.18, 0.18, 0.24, 0.40),
         temperature: float = 1.0,
     ) -> None:
         self.mode = mode
         self.base_prior = np.array(base_prior, dtype=np.float64)
         self.temperature = temperature
-        # Shared 9-parameter model: [bias_sem, bias_con, bias_col, w_nqc, w_gap, w_neg_ent, w_cov, w_qcue, shrinkage_logit]
-        self.theta: np.ndarray = np.array([0.25, 0.05, 0.20, 0.35, 0.25, 0.20, 0.15, 0.45], dtype=np.float64)
-        self.shrinkage: float = 0.5  # weight on calibrated vs zeroshot prior, tuned on dev CV
+        # Shared 9-parameter model: [b_sem, b_con, b_col, b_par, w_nqc, w_gap, w_neg_ent, w_cov, w_qcue]
+        self.theta: np.ndarray = np.array([0.15, 0.05, 0.25, 0.55, 0.35, 0.25, 0.20, 0.15, 0.45], dtype=np.float64)
+        self.shrinkage: float = 0.5
         self.is_calibrated: bool = False
 
     def _zeroshot_weights(
@@ -157,24 +170,27 @@ class QPPRouter:
         num_symbolic_constraints: int,
         num_seed_movies: int,
         num_semantic_queries: int,
+        num_parametric: int = 0,
     ) -> np.ndarray:
         query_boost = np.array(
             [
-                1.0 + 0.20 * min(3, num_semantic_queries),
-                1.0 + 0.45 * min(3, num_symbolic_constraints),
-                1.0 + 0.55 * min(3, num_seed_movies),
+                1.0 + 0.15 * min(3, num_semantic_queries),
+                1.0 + 0.55 * min(3, num_symbolic_constraints),
+                1.0 + 0.50 * min(3, num_seed_movies),
+                1.0 + 0.40 * min(1.0, num_parametric / 20.0),
             ],
             dtype=np.float64,
         )
-        sig_vec = np.array([signals[s].signal_strength for s in STREAMS], dtype=np.float64)
+        sig_vec = np.array([_get_signal(signals, s).signal_strength for s in STREAMS], dtype=np.float64)
         raw = active_mask * self.base_prior * query_boost * (0.4 + 0.6 * sig_vec)
         tot = float(np.sum(raw))
         return raw / tot if tot > 1e-9 else active_mask / np.sum(active_mask)
 
     @staticmethod
     def _shared_softmax(theta: np.ndarray, feats: np.ndarray, active_mask: np.ndarray, temperature: float = 1.0) -> np.ndarray:
-        biases = theta[:3]
-        shared_w = theta[3:8]  # applied to [nqc, top_gap, 1-entropy, coverage, query_cue] = feats[:, 2:7]
+        n_s = len(STREAMS)
+        biases = theta[:n_s]
+        shared_w = theta[n_s : n_s + 5]
         logits = (biases + feats[:, 2:7] @ shared_w) / max(temperature, 1e-6)
         logits = np.where(active_mask > 0.5, logits, -1e9)
         logits -= np.max(logits)
@@ -188,13 +204,14 @@ class QPPRouter:
         num_symbolic_constraints: int = 0,
         num_seed_movies: int = 0,
         num_semantic_queries: int = 1,
+        num_parametric: int = 0,
         llm_weights: Optional[Dict[str, float]] = None,
     ) -> Dict[str, float]:
-        """Compute simplex weight vector w = (w_sem, w_con, w_col) summing to 1.0."""
-        active_mask = np.array([1.0 if signals[s].count > 0 else 0.0 for s in STREAMS], dtype=np.float64)
+        """Compute simplex weight vector w = (w_sem, w_con, w_col, w_par) summing to 1.0."""
+        active_mask = np.array([1.0 if _get_signal(signals, s).count > 0 else 0.0 for s in STREAMS], dtype=np.float64)
 
         if self.mode == "fixed":
-            w = np.array([0.40, 0.35, 0.25], dtype=np.float64)
+            w = np.array([0.40, 0.35, 0.25, 0.0], dtype=np.float64)
             return {s: float(w[i]) for i, s in enumerate(STREAMS)}
 
         if self.mode == "llm" and llm_weights is not None:
@@ -203,11 +220,12 @@ class QPPRouter:
                     max(0.0, float(llm_weights.get("w_sem", 0.40))),
                     max(0.0, float(llm_weights.get("w_con", 0.30))),
                     max(0.0, float(llm_weights.get("w_col", 0.30))),
+                    0.0,
                 ],
                 dtype=np.float64,
             )
             tot = float(np.sum(raw))
-            w = raw / tot if tot > 1e-9 else self.base_prior.copy()
+            w = raw / tot if tot > 1e-9 else np.array([0.40, 0.30, 0.30, 0.0], dtype=np.float64)
             return {s: float(w[i]) for i, s in enumerate(STREAMS)}
 
         if float(np.sum(active_mask)) == 0.0:
@@ -215,7 +233,7 @@ class QPPRouter:
             return {s: float(w[i]) for i, s in enumerate(STREAMS)}
 
         w_zs = self._zeroshot_weights(
-            signals, active_mask, num_symbolic_constraints, num_seed_movies, num_semantic_queries
+            signals, active_mask, num_symbolic_constraints, num_seed_movies, num_semantic_queries, num_parametric
         )
         if self.mode == "qpp_zeroshot":
             return {s: float(w_zs[i]) for i, s in enumerate(STREAMS)}
@@ -225,6 +243,7 @@ class QPPRouter:
             num_symbolic_constraints=num_symbolic_constraints,
             num_seed_movies=num_seed_movies,
             num_semantic_queries=num_semantic_queries,
+            num_parametric=num_parametric,
         )
         w_cal = self._shared_softmax(self.theta, feats, active_mask, self.temperature)
         w = (1.0 - self.shrinkage) * w_zs + self.shrinkage * w_cal
@@ -251,14 +270,15 @@ class QPPRouter:
                 continue
             s_lists: Dict[str, List[Tuple[str, float]]] = ex["stream_lists"]  # type: ignore[assignment]
             signals: Dict[str, StreamSignals] = ex["signals"]  # type: ignore[assignment]
-            active_mask = np.array([1.0 if signals[s].count > 0 else 0.0 for s in STREAMS], dtype=np.float64)
+            active_mask = np.array([1.0 if _get_signal(signals, s).count > 0 else 0.0 for s in STREAMS], dtype=np.float64)
             if float(np.sum(active_mask)) == 0.0:
                 continue
             n_sym = int(ex.get("num_symbolic", 0))  # type: ignore[arg-type]
             n_seed = int(ex.get("num_seeds", 0))  # type: ignore[arg-type]
             n_sq = int(ex.get("num_sem_queries", 1))  # type: ignore[arg-type]
-            feats = extract_feature_vector(signals, n_sym, n_seed, n_sq)
-            w_zs = self._zeroshot_weights(signals, active_mask, n_sym, n_seed, n_sq)
+            n_par = int(ex.get("num_parametric", 0))  # type: ignore[arg-type]
+            feats = extract_feature_vector(signals, n_sym, n_seed, n_sq, n_par)
+            w_zs = self._zeroshot_weights(signals, active_mask, n_sym, n_seed, n_sq, n_par)
 
             cand_set = set()
             rank_inv: Dict[str, Dict[str, float]] = {}
@@ -271,7 +291,7 @@ class QPPRouter:
             if not (cand_set & targets):
                 continue
             cands = list(cand_set)
-            R = np.zeros((len(cands), 3), dtype=np.float64)
+            R = np.zeros((len(cands), len(STREAMS)), dtype=np.float64)
             is_pos = np.zeros(len(cands), dtype=np.bool_)
             for idx, cid in enumerate(cands):
                 for s_i, s in enumerate(STREAMS):

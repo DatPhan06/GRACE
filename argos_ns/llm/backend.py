@@ -75,6 +75,7 @@ class ProfileOutput:
     llm_weights: Dict[str, float] = field(
         default_factory=lambda: {"w_sem": 0.40, "w_con": 0.30, "w_col": 0.30}
     )
+    parametric_candidates: List[str] = field(default_factory=list)
 
 
 def _extract_json_object(raw: str) -> Dict[str, Any]:
@@ -361,6 +362,8 @@ class LocalLLMBackend:
         else:
             llm_w = {"w_sem": 0.40, "w_con": 0.30, "w_col": 0.30}
 
+        par_cands = [str(x).strip() for x in data.get("parametric_candidates", []) if str(x).strip()]
+
         return ProfileOutput(
             user_preferences=user_pref,
             liked_movies=liked,
@@ -368,6 +371,7 @@ class LocalLLMBackend:
             semantic_queries=sem_q[:3],
             constraints=ConstraintSet(symbolic=sym_c, semantic=sem_c),
             llm_weights=llm_w,
+            parametric_candidates=par_cands[:40],
         )
 
     def profile_conversation(
@@ -379,7 +383,7 @@ class LocalLLMBackend:
     ) -> ProfileOutput:
         sys_p = PROFILER_SYSTEM_PROMPT.replace("{available_genres}", ", ".join(sorted(available_genres)))
         usr_p = PROFILER_USER_PROMPT.replace("{conversation}", conversation)
-        raw = self.generate_text(sys_p, usr_p, max_new_tokens=768, temperature=temperature, seed=seed)
+        raw = self.generate_text(sys_p, usr_p, max_new_tokens=1280, temperature=temperature, seed=seed)
         return self._parse_profile_raw(raw, conversation)
 
     def profile_conversation_batch(
@@ -391,7 +395,7 @@ class LocalLLMBackend:
     ) -> Tuple[List[ProfileOutput], List[Dict[str, Any]]]:
         sys_p = PROFILER_SYSTEM_PROMPT.replace("{available_genres}", ", ".join(sorted(available_genres)))
         prompts = [(sys_p, PROFILER_USER_PROMPT.replace("{conversation}", c)) for c in conversations]
-        raws, usages = self.generate_batch(prompts, max_new_tokens=768, temperature=temperature, seed=seed)
+        raws, usages = self.generate_batch(prompts, max_new_tokens=1280, temperature=temperature, seed=seed)
         return [self._parse_profile_raw(r, c) for r, c in zip(raws, conversations)], usages
 
     @staticmethod

@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import re
 import subprocess
+
+os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -579,17 +582,21 @@ def main() -> None:
         llm_backend = shared_llm if shared_llm is not None else RuleBasedFallbackBackend(kg)
 
         if args.calibrate_dev > 0 and any("calibrated" in c for c in args.configs):
-            print(f"Calibrating 8-param shared QPP router with 3-fold dev CV ({args.calibrate_dev} examples)...")
+            print(f"Calibrating 9-param shared QPP router with strictly leak-free 3-fold dev CV ({args.calibrate_dev} examples)...")
+            dev_holdout = max(args.calibrate_dev * 2, 500)
+            dev_collab = CollaborativeRetriever(kg=kg)
+            dev_collab.fit_from_train_dialogs(train_path, exclude_tail_n=dev_holdout)
+            dev_retriever = HybridRetriever(kg=kg, semantic=sem, collaborative=dev_collab, router=router)
             dev_ex = _build_dev_examples_for_qpp(
                 kg=kg,
-                retriever=retriever,
+                retriever=dev_retriever,
                 rule_backend=RuleBasedFallbackBackend(kg),
                 train_path=train_path,
                 dev_size=args.calibrate_dev,
                 seed=args.seed,
             )
             cal_info = router.fit_on_dev(dev_ex)
-            print(f"Dev calibration result: {cal_info}")
+            print(f"Dev calibration result (zero dev-CF leakage): {cal_info}")
 
         reranker = DecoupledReranker(
             kg=kg,
