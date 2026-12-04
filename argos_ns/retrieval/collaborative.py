@@ -79,6 +79,7 @@ class CollaborativeRetriever:
         self._dense_model: Any = None
         self._dlg_faiss: Any = None
         self._dlg_emb: Optional[np.ndarray] = None
+        self._last_emb: Optional[np.ndarray] = None
 
         # Closed-form EASE^R + Directed-Ridge & Dual-Space Semantic-Behavioral Projector (train-only)
         self._mids: List[str] = list(kg.movies.keys())
@@ -101,6 +102,7 @@ class CollaborativeRetriever:
         item_embeddings: Optional[np.ndarray] = None,
         movie_ids: Optional[Sequence[str]] = None,
         precomputed_dlg_emb: Optional[np.ndarray] = None,
+        precomputed_last_emb: Optional[np.ndarray] = None,
         fit_neural_cf: bool = True,
         seed: int = 42,
     ) -> Dict[str, Any]:
@@ -139,9 +141,11 @@ class CollaborativeRetriever:
         self._dense_model = dense_model
         self._dlg_faiss = None
         self._dlg_emb = None
+        self._last_emb = None
         self._closed_cf = None
         self._sb_proj = None
         dlg_texts_for_dense: List[str] = []
+        last_texts_for_dense: List[str] = []
         sb_ctx_seed_lists: List[List[int]] = []
         sb_tgt_indices: List[int] = []
         dlg_df: Counter[str] = Counter()
@@ -172,6 +176,7 @@ class CollaborativeRetriever:
                     self._dlg_snippets.append(" | ".join(dialog_turns[-2:])[-220:])
                     self._dlg_lens.append(len(toks))
                     dlg_texts_for_dense.append(full_text[-512:])
+                    last_texts_for_dense.append(" ".join(dialog_turns[-2:])[-384:])
                     sb_ctx_seed_lists.append(seed_indices)
                     sb_tgt_indices.append(self._mid2idx[primary_tid])
                     for tok, cnt in Counter(toks).items():
@@ -239,6 +244,33 @@ class CollaborativeRetriever:
                 if cpath:
                     np.save(cpath, self._dlg_emb)
 
+        if precomputed_last_emb is not None and precomputed_last_emb.shape[0] >= n_dlg:
+            self._last_emb = precomputed_last_emb[:n_dlg].astype(np.float32, copy=False)
+        elif dense_model is not None and last_texts_for_dense:
+            cpath_last = None
+            if cache_dir is not None:
+                cdir = Path(cache_dir)
+                cdir.mkdir(parents=True, exist_ok=True)
+                tag_l = hashlib.md5(
+                    f"dlglast:{self.kg.dataset_name}:{n_dlg}:{exclude_tail_n}".encode()
+                ).hexdigest()[:12]
+                cpath_last = cdir / f"dlg_last_emb_{self.kg.dataset_name}_{tag_l}.npy"
+            if cpath_last and cpath_last.exists():
+                arr = np.load(cpath_last)
+                if arr.shape[0] == n_dlg:
+                    self._last_emb = arr.astype(np.float32, copy=False)
+            if self._last_emb is None:
+                emb_l = dense_model.encode(
+                    last_texts_for_dense,
+                    batch_size=256,
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                    convert_to_numpy=True,
+                )
+                self._last_emb = emb_l.astype(np.float32, copy=False)
+                if cpath_last:
+                    np.save(cpath_last, self._last_emb)
+
         if self._dlg_emb is not None:
             try:
                 import faiss
@@ -249,7 +281,7 @@ class CollaborativeRetriever:
             except ImportError:
                 self._dlg_faiss = None
 
-        # Fit Closed-Form EASE^R + Directed-Ridge & Dual-Space SBProjector (strictly on train split!)
+        # Fit Closed-Form EASE^R + Directed-Ridge & 3-Seed Multi-View SBProjector (strictly on train split!)
         cf_extra_stats: Dict[str, Any] = {}
         if fit_neural_cf and len(sb_tgt_indices) >= 20:
             ccf = ClosedFormItemCF()
@@ -268,6 +300,7 @@ class CollaborativeRetriever:
                     movie_ids=self._mids,
                     item_embeddings=self._item_emb,
                     dlg_embeddings=self._dlg_emb,
+                    last_embeddings=self._last_emb,
                     ctx_seed_lists=sb_ctx_seed_lists,
                     dlg_texts=dlg_texts_for_dense,
                     tgt_indices=sb_tgt_indices,
@@ -313,15 +346,19 @@ class CollaborativeRetriever:
             **cf_extra_stats,
         }
 
-    def _encode_query_dialog(self, dialog_text: str) -> Optional[np.ndarray]:
+    def _encode_query_views(self, dialog_text: str) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
         if self._dense_model is None or not dialog_text:
-            return None
-        return self._dense_model.encode(
-            [dialog_text[-512:]],
+            return None, None
+        lines = [ln for ln in dialog_text.splitlines() if ln.strip()]
+        full_s = " ".join(lines)[-512:] if lines else dialog_text[-512:]
+        last_s = " ".join(lines[-2:])[-384:] if lines else dialog_text[-384:]
+        embs = self._dense_model.encode(
+            [full_s, last_s],
             normalize_embeddings=True,
             show_progress_bar=False,
             convert_to_numpy=True,
         ).astype(np.float32)
+        return embs[0:1], embs[1:2]
 
     def _retrieve_dialogue_knn(
         self,
@@ -429,20 +466,21 @@ class CollaborativeRetriever:
         seed_orig = [self._mid2idx[s] for s in seed_ids if s in self._mid2idx]
         excl_orig = {self._mid2idx[e] for e in excl if e in self._mid2idx}
 
-        # Encode query dialog once (shared between Dense Dialogue-kNN and Dual-Space SBProjector!)
+        # Encode query dialog views once (shared between Dense Dialogue-kNN and 3-Seed MV-SBNet!)
         need_q_emb = bool(dialog_text) and (
             (enable_dialogue_knn and self._dlg_emb is not None)
             or (enable_sb_projector and self._sb_proj is not None and self._sb_proj.is_fitted)
         )
-        q_emb = self._encode_query_dialog(dialog_text) if need_q_emb else None
+        q_emb, q_last_emb = self._encode_query_views(dialog_text) if need_q_emb else (None, None)
 
-        # Component 1: Dual-Space Semantic-Behavioral Projector (SBProjector)
+        # Component 1: 3-Seed Multi-View Semantic-Behavioral Projector (MV-SBNet)
         sb_list: List[Tuple[str, float]] = []
         if enable_sb_projector and self._sb_proj is not None and self._sb_proj.is_fitted and q_emb is not None and self._item_emb is not None:
             raw_sb = self._sb_proj.score_query(
                 kg=self.kg,
                 item_embeddings=self._item_emb,
                 dlg_emb=q_emb[0],
+                last_emb=(q_last_emb[0] if q_last_emb is not None else None),
                 dialog_text=dialog_text,
                 seed_orig_indices=seed_orig,
                 exclude_orig_indices=excl_orig,
@@ -494,9 +532,9 @@ class CollaborativeRetriever:
         # Fuse active components with sharp rank + normalized probability combination
         if sb_list:
             comp_weights = [
-                (sb_list, 0.44),
-                (knn_list, 0.24),
-                (cf_list, 0.22),
+                (sb_list, 0.48),
+                (knn_list, 0.22),
+                (cf_list, 0.20),
                 (kg_list, 0.10),
             ]
         else:

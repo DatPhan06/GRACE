@@ -23,6 +23,8 @@ from argos_ns.constraints.models import (
 from argos_ns.kg.engine import KnowledgeGraphEngine
 from argos_ns.kg.schema import MovieNode, normalize_genre, normalize_text, normalize_title
 from argos_ns.llm.prompts import (
+    GENERATIVE_REFINE_SYSTEM_PROMPT,
+    GENERATIVE_REFINE_USER_PROMPT,
     PROFILER_SYSTEM_PROMPT,
     PROFILER_USER_PROMPT,
     PURE_LLM_CRITIC_SYSTEM_PROMPT,
@@ -595,6 +597,64 @@ class LocalLLMBackend:
             parsed.append([str(t).strip() for t in titles if str(t).strip()] if isinstance(titles, list) else [])
         return parsed, usages
 
+    @staticmethod
+    def _build_generative_refine_prompt(
+        conversation: str,
+        cf_hint_titles: Sequence[str],
+        exemplars: Sequence[Tuple[str, str]] = (),
+        active_constraints: Sequence[str] = (),
+    ) -> Tuple[str, str]:
+        ex_s = (
+            "\n".join(f'- "{snip}" -> {title}' for snip, title in exemplars[:2])
+            if exemplars
+            else "None"
+        )
+        cf_s = ", ".join(cf_hint_titles[:15]) if cf_hint_titles else "None"
+        cons_s = "; ".join(active_constraints) if active_constraints else "None"
+        usr_p = (
+            GENERATIVE_REFINE_USER_PROMPT.replace("{conversation}", conversation[-2000:])
+            .replace("{constraints_block}", cons_s)
+            .replace("{exemplars_block}", ex_s)
+            .replace("{cf_hints}", cf_s)
+        )
+        return GENERATIVE_REFINE_SYSTEM_PROMPT, usr_p
+
+    @staticmethod
+    def _parse_titles_raw(raw: str) -> List[str]:
+        data = _extract_json_object(raw)
+        titles = data.get("titles", [])
+        if isinstance(titles, list):
+            return [str(t).strip() for t in titles if str(t).strip()]
+        return []
+
+    def generative_refine(
+        self,
+        conversation: str,
+        cf_hint_titles: Sequence[str],
+        exemplars: Sequence[Tuple[str, str]] = (),
+        active_constraints: Sequence[str] = (),
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> List[str]:
+        sys_p, usr_p = self._build_generative_refine_prompt(
+            conversation, cf_hint_titles, exemplars, active_constraints
+        )
+        raw = self.generate_text(sys_p, usr_p, max_new_tokens=1024, temperature=temperature, seed=seed)
+        return self._parse_titles_raw(raw)
+
+    def generative_refine_batch(
+        self,
+        items: Sequence[Tuple[str, Sequence[str], Sequence[Tuple[str, str]], Sequence[str]]],
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> Tuple[List[List[str]], List[Dict[str, Any]]]:
+        prompts = [
+            self._build_generative_refine_prompt(conv, hints, exems, cons)
+            for conv, hints, exems, cons in items
+        ]
+        raws, usages = self.generate_batch(prompts, max_new_tokens=1024, temperature=temperature, seed=seed)
+        return [self._parse_titles_raw(r) for r in raws], usages
+
 
 class RuleBasedFallbackBackend:
     """Zero-GPU deterministic extractor/backend for fast CPU unit tests & local retrieval pilots."""
@@ -740,6 +800,25 @@ class RuleBasedFallbackBackend:
 
     def zero_shot_recommend(self, conversation: str, top_k: int = 50) -> List[str]:
         return []
+
+    def generative_refine(
+        self,
+        conversation: str,
+        cf_hint_titles: Sequence[str],
+        exemplars: Sequence[Tuple[str, str]] = (),
+        active_constraints: Sequence[str] = (),
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> List[str]:
+        return []
+
+    def generative_refine_batch(
+        self,
+        items: Sequence[Tuple[str, Sequence[str], Sequence[Tuple[str, str]], Sequence[str]]],
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> Tuple[List[List[str]], List[Dict[str, Any]]]:
+        return [[] for _ in items], [self._zero_usage() for _ in items]
 
     @staticmethod
     def _zero_usage() -> Dict[str, Any]:

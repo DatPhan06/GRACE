@@ -289,3 +289,85 @@ def test_run_batch_matches_run_turn(inspired_kg: KnowledgeGraphEngine) -> None:
         for s_res, b_res in zip(serial, batched):
             assert b_res.ranked_ids == s_res.ranked_ids, f"Mismatch in {cfg_name}!"
             assert b_res.relaxation_triggered == s_res.relaxation_triggered
+
+
+def test_tier_gated_verifier_preserves_core_and_soft_recall(inspired_kg: KnowledgeGraphEngine) -> None:
+    """Verify Tier-Gated Neuro-Symbolic Verification:
+    1) Single casual OPTIONAL genre preference preserves full pool recall (hard_enforced=False).
+    2) Explicit CORE / NOT_IN / multi-constraint queries ALWAYS trigger strict hard verification (Theorem 2).
+    """
+    ver = NeuroSymbolicVerifier(inspired_kg, min_valid_threshold=3)
+    sample_pool = list(inspired_kg.movies.keys())[:200]
+
+    # Case 1: Single casual optional genre mention in open chat -> preserve recall
+    casual_cs = ConstraintSet(
+        symbolic=[SymbolicConstraint(SymbolicField.GENRE, SymbolicOp.IN, ("horror",), PriorityTier.OPTIONAL)]
+    )
+    rep_casual = ver.verify(sample_pool, casual_cs, tier_gated=True, force_hard=False)
+    assert rep_casual.hard_enforced is False
+    assert len(rep_casual.approved_ids) == len(sample_pool)
+
+    # Same constraint with tier_gated=False (ablation) MUST hard filter
+    rep_hard_ablation = ver.verify(sample_pool, casual_cs, tier_gated=False, force_hard=False)
+    assert rep_hard_ablation.hard_enforced is True
+    assert all("horror" in inspired_kg.movies[m].genres for m in rep_hard_ablation.approved_ids)
+
+    # Case 2: Explicit NOT_IN or CORE or multi-constraint MUST ALWAYS hard-enforce even with tier_gated=True
+    excl_cs = ConstraintSet(
+        symbolic=[SymbolicConstraint(SymbolicField.GENRE, SymbolicOp.NOT_IN, ("horror",), PriorityTier.SOFT)]
+    )
+    rep_excl = ver.verify(sample_pool, excl_cs, tier_gated=True, force_hard=False)
+    assert rep_excl.hard_enforced is True
+    assert all("horror" not in inspired_kg.movies[m].genres for m in rep_excl.approved_ids)
+
+    multi_cs = ConstraintSet(
+        symbolic=[
+            SymbolicConstraint(SymbolicField.GENRE, SymbolicOp.IN, ("action",), PriorityTier.SOFT),
+            SymbolicConstraint(SymbolicField.YEAR, SymbolicOp.GTE, 2005, PriorityTier.SOFT),
+        ]
+    )
+    rep_multi = ver.verify(sample_pool, multi_cs, tier_gated=True, force_hard=False)
+    assert rep_multi.hard_enforced is True
+    for m in rep_multi.approved_ids:
+        node = inspired_kg.movies[m]
+        assert "action" in node.genres and (node.year is not None and node.year >= 2005)
+
+
+def test_generative_refine_strictly_respects_theorem2_hard_set(inspired_kg: KnowledgeGraphEngine) -> None:
+    """Verify Stage-6 Generative Refinement (Par+) NEVER introduces out-of-catalog items or
+    movies violating the verified hard-constraint feasible set M_G(C*) (Theorem 2).
+    """
+    sem = SemanticRetriever(inspired_kg, backend="tfidf")
+    col = CollaborativeRetriever(inspired_kg)
+    ret = HybridRetriever(inspired_kg, sem, col, QPPRouter("qpp_zeroshot"))
+    llm = RuleBasedFallbackBackend(inspired_kg)
+    rr = DecoupledReranker(inspired_kg, cross_encoder_model=None, llm_backend=llm, use_cross_encoder=False, use_llm_stage2=True)
+    pipe = ARGOSNSPipeline(inspired_kg, ret, rr, llm, PRESET_CONFIGS["argos_ns"])
+
+    # Hard constraint: NO horror, MPAA <= PG
+    cs = [
+        SymbolicConstraint(SymbolicField.GENRE, SymbolicOp.NOT_IN, ("horror",), PriorityTier.CORE),
+        SymbolicConstraint(SymbolicField.MPAA, SymbolicOp.MAX_MPAA, "PG", PriorityTier.CORE),
+    ]
+    allowed = set(evaluate_constraint_conjunction(inspired_kg, cs))
+    valid_sample = sorted(allowed)[:30]
+    # Pick a guaranteed horror R-rated movie to inject as a rogue Par+ suggestion
+    rogue_titles = ["Nonexistent Hallucinated Movie (2099)"]
+    for mid, node in inspired_kg.movies.items():
+        if "horror" in node.genres and mid not in allowed:
+            rogue_titles.append(node.display_title)
+            break
+    # Also include 2 valid movies from allowed
+    rogue_titles.extend(inspired_kg.movies[m].display_title for m in valid_sample[:2])
+
+    fused = pipe._fuse_generative_refine(
+        verified_ids=valid_sample,
+        raw_par_plus_titles=rogue_titles,
+        excl_ids=set(),
+        seen_ids=set(),
+        allowed_hard_set=allowed,
+        k_out=20,
+    )
+    assert len(fused) == 20
+    assert all(mid in allowed for mid in fused)
+    assert all(mid in inspired_kg.movies for mid in fused)

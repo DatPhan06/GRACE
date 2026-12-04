@@ -152,14 +152,14 @@ class QPPRouter:
     def __init__(
         self,
         mode: str = "qpp_zeroshot",
-        base_prior: Tuple[float, float, float, float] = (0.18, 0.18, 0.24, 0.40),
+        base_prior: Tuple[float, float, float, float] = (0.14, 0.16, 0.40, 0.30),
         temperature: float = 1.0,
     ) -> None:
         self.mode = mode
         self.base_prior = np.array(base_prior, dtype=np.float64)
         self.temperature = temperature
         # Shared 9-parameter model: [b_sem, b_con, b_col, b_par, w_nqc, w_gap, w_neg_ent, w_cov, w_qcue]
-        self.theta: np.ndarray = np.array([0.15, 0.05, 0.25, 0.55, 0.35, 0.25, 0.20, 0.15, 0.45], dtype=np.float64)
+        self.theta: np.ndarray = np.array([0.10, 0.05, 0.45, 0.40, 0.35, 0.25, 0.20, 0.15, 0.45], dtype=np.float64)
         self.shrinkage: float = 0.5
         self.is_calibrated: bool = False
 

@@ -7,6 +7,7 @@ from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tup
 
 from argos_ns.constraints.models import (
     ConstraintSet,
+    PriorityTier,
     SemanticConstraint,
     SymbolicConstraint,
     SymbolicField,
@@ -183,11 +184,38 @@ def evaluate_constraint_conjunction(
     return frozenset(result)
 
 
-class NeuroSymbolicVerifier:
-    """Two-layer Neuro-Symbolic Dual Verifier.
+def is_binding_constraint_set(
+    active_sym: Sequence[SymbolicConstraint],
+    force_hard: bool = False,
+) -> bool:
+    """Determine whether extracted symbolic constraints represent a binding hard filter
+    (enforced deterministically via Stage 4a + Stage 5 B&B) vs. a casual single-attribute
+    open-chat preference (soft-boosted via KG retrieval without destructive catalog pruning).
 
-    - Layer 4a (Symbolic): Exact deterministic KG verification over C_sym.
-      Guarantees 100% symbolic compliance (zero false positives on KG attributes).
+    Guarantees Theorem 2 (Core Inviolability): ANY CORE constraint, explicit exclusion
+    (NOT_IN), safety cap (MAX_MPAA), conjunctive AND (ALL), 2-hop relational constraint
+    (HOP2_COLLAB), multi-constraint query (|C_sym| >= 2), or benchmark-explicit constraint
+    set ALWAYS triggers strict deterministic Stage 4a verification.
+    """
+    if not active_sym:
+        return False
+    if force_hard or len(active_sym) >= 2:
+        return True
+    c = active_sym[0]
+    if c.priority == PriorityTier.CORE:
+        return True
+    if c.op in (SymbolicOp.NOT_IN, SymbolicOp.MAX_MPAA, SymbolicOp.ALL, SymbolicOp.HOP2_COLLAB):
+        return True
+    return False
+
+
+class NeuroSymbolicVerifier:
+    """Two-layer Tier-Gated Neuro-Symbolic Dual Verifier.
+
+    - Layer 4a (Symbolic): Exact deterministic KG verification over binding C_sym.
+      Guarantees 100% symbolic compliance (zero false positives on KG attributes, Theorem 2).
+      For loose single-attribute open-chat hints (tier_gated=True, non-binding), gently
+      preserves candidate pool recall without destructive pruning.
     - Layer 4b (Semantic): Grounded verification over C_sem using an optional
       calibrated cross-encoder / NLI scorer on KG movie plots (or skipped cleanly
       when C_sem is empty).
@@ -209,28 +237,40 @@ class NeuroSymbolicVerifier:
         self,
         candidate_ids: Sequence[str],
         constraints: ConstraintSet,
+        tier_gated: bool = True,
+        force_hard: bool = False,
     ) -> VerificationReport:
         """Filter `candidate_ids` preserving input ranking order."""
         t0 = time.perf_counter()
         active_sym = constraints.active_symbolic()
+        hard_mode = (not tier_gated) or is_binding_constraint_set(active_sym, force_hard=force_hard)
 
         # Precompute satisfying set per symbolic constraint for precise rejection trace
-        sym_sets: List[Tuple[SymbolicConstraint, FrozenSet[str]]] = [
-            (c, evaluate_symbolic_constraint(self.kg, c)) for c in active_sym
-        ]
+        sym_sets: List[Tuple[SymbolicConstraint, FrozenSet[str]]] = (
+            [(c, evaluate_symbolic_constraint(self.kg, c)) for c in active_sym]
+            if (active_sym and hard_mode)
+            else []
+        )
 
         sym_approved: List[str] = []
         rejected_sym: Dict[str, List[str]] = {}
 
-        for mid in candidate_ids:
-            if mid not in self.kg.movies:
-                rejected_sym[mid] = ["out_of_catalog"]
-                continue
-            violations = [c.to_human_str() for c, s in sym_sets if mid not in s]
-            if violations:
-                rejected_sym[mid] = violations
-            else:
-                sym_approved.append(mid)
+        if hard_mode and sym_sets:
+            for mid in candidate_ids:
+                if mid not in self.kg.movies:
+                    rejected_sym[mid] = ["out_of_catalog"]
+                    continue
+                violations = [c.to_human_str() for c, s in sym_sets if mid not in s]
+                if violations:
+                    rejected_sym[mid] = violations
+                else:
+                    sym_approved.append(mid)
+        else:
+            for mid in candidate_ids:
+                if mid in self.kg.movies:
+                    sym_approved.append(mid)
+                else:
+                    rejected_sym[mid] = ["out_of_catalog"]
 
         t_sym_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -271,7 +311,8 @@ class NeuroSymbolicVerifier:
             rejected_semantic=rejected_sem,
             symbolic_pass_count=len(sym_approved),
             semantic_pass_count=len(final_approved),
-            requires_relaxation=(len(final_approved) < self.tau and bool(active_sym)),
+            requires_relaxation=(hard_mode and len(final_approved) < self.tau and bool(active_sym)),
+            hard_enforced=bool(hard_mode and active_sym),
             symbolic_latency_ms=t_sym_ms,
             semantic_latency_ms=t_sem_ms,
         )

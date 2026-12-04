@@ -50,8 +50,9 @@ class PipelineConfig:
     enable_parametric: bool = True          # KG-grounded parametric world-knowledge stream
     enable_signal_rerank: bool = True       # Provenance evidence badges + in-context train exemplars
     verifier_mode: str = "neuro_symbolic"   # none | pure_llm | symbolic_only | neuro_symbolic
+    tier_gated_verifier: bool = True        # True: hard-verify binding constraints, soft-preserve casual single hints
     relaxation_mode: str = "exact_bnb"      # none | pure_llm | static_macs | exact_bnb
-    reranker_mode: str = "decoupled"        # none | stage1_only | llm_only | decoupled
+    reranker_mode: str = "generative_refine"  # none | stage1_only | llm_only | decoupled | generative_refine
     min_valid_tau: int = 3
     n_per_stream: int = 150
     pool_size: int = 300
@@ -69,6 +70,7 @@ class PipelineConfig:
             "enable_parametric": self.enable_parametric,
             "enable_signal_rerank": self.enable_signal_rerank,
             "verifier_mode": self.verifier_mode,
+            "tier_gated_verifier": self.tier_gated_verifier,
             "relaxation_mode": self.relaxation_mode,
             "reranker_mode": self.reranker_mode,
             "min_valid_tau": self.min_valid_tau,
@@ -91,8 +93,9 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         enable_parametric=True,
         enable_signal_rerank=True,
         verifier_mode="neuro_symbolic",
+        tier_gated_verifier=True,
         relaxation_mode="exact_bnb",
-        reranker_mode="decoupled",
+        reranker_mode="generative_refine",
     ),
     "argos_ns_calibrated": PipelineConfig(
         name="argos_ns_calibrated",
@@ -104,8 +107,9 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         enable_parametric=True,
         enable_signal_rerank=True,
         verifier_mode="neuro_symbolic",
+        tier_gated_verifier=True,
         relaxation_mode="exact_bnb",
-        reranker_mode="decoupled",
+        reranker_mode="generative_refine",
     ),
     "grace_local": PipelineConfig(
         name="grace_local",
@@ -117,6 +121,7 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         enable_parametric=False,
         enable_signal_rerank=False,
         verifier_mode="none",
+        tier_gated_verifier=False,
         relaxation_mode="none",
         reranker_mode="llm_only",
     ),
@@ -130,6 +135,7 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         enable_parametric=False,
         enable_signal_rerank=False,
         verifier_mode="none",
+        tier_gated_verifier=False,
         relaxation_mode="none",
         reranker_mode="llm_only",
         matched_compute_n=3,
@@ -144,6 +150,7 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         enable_parametric=False,
         enable_signal_rerank=False,
         verifier_mode="pure_llm",
+        tier_gated_verifier=False,
         relaxation_mode="pure_llm",
         reranker_mode="decoupled",
     ),
@@ -157,10 +164,19 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         enable_parametric=False,
         enable_signal_rerank=False,
         verifier_mode="symbolic_only",
+        tier_gated_verifier=False,
         relaxation_mode="static_macs",
         reranker_mode="decoupled",
     ),
-    # Leave-one-out Ablations
+    # Leave-one-out Ablations (each modifies exactly ONE component vs argos_ns)
+    "ablation_listwise_rerank": PipelineConfig(
+        name="ablation_listwise_rerank",
+        reranker_mode="decoupled",
+    ),
+    "ablation_hard_all_verifier": PipelineConfig(
+        name="ablation_hard_all_verifier",
+        tier_gated_verifier=False,
+    ),
     "ablation_no_sb_projector": PipelineConfig(
         name="ablation_no_sb_projector",
         enable_sb_projector=False,
@@ -352,6 +368,69 @@ class ARGOSNSPipeline:
         self.exact_relaxer = ExactKGRelaxationEngine(kg=kg, min_candidates_tau=config.min_valid_tau)
         self.static_relaxer = StaticSequentialRelaxationEngine(kg=kg, min_candidates_tau=config.min_valid_tau)
 
+    def _compute_allowed_hard_set(
+        self,
+        ver_report: Optional[VerificationReport],
+        relax_result: Optional[RelaxationResult],
+        active_constraints: ConstraintSet,
+        excl_ids: Set[str],
+    ) -> Optional[Set[str]]:
+        """Exact feasible KG set M_G(C*) enforced across Stage-6 refinement (Theorem 2)."""
+        if relax_result is not None:
+            return set(relax_result.matched_ids) - excl_ids
+        if ver_report is not None and ver_report.hard_enforced and active_constraints.active_symbolic():
+            return set(evaluate_constraint_conjunction(self.kg, active_constraints.active_symbolic())) - excl_ids
+        return None
+
+    def _fuse_generative_refine(
+        self,
+        verified_ids: Sequence[str],
+        raw_par_plus_titles: Sequence[str],
+        excl_ids: Set[str],
+        seen_ids: Set[str],
+        allowed_hard_set: Optional[Set[str]],
+        k_out: int,
+    ) -> List[str]:
+        """Ground Stage-6 Par+ titles strictly onto KG (0% OOC), enforce hard-constraint
+        feasibility M_G(C*) (Theorem 2), and fuse with Stage-1 verified pool via sharp RRF.
+        """
+        par_excl = excl_ids | seen_ids
+        par_plus_ids: List[str] = []
+        seen_p: Set[str] = set()
+        for raw_t in raw_par_plus_titles:
+            mids = self.kg.resolve_title(str(raw_t))
+            if not mids:
+                continue
+            mid = mids[0]
+            if mid in seen_p or mid in par_excl:
+                continue
+            if allowed_hard_set is not None and mid not in allowed_hard_set:
+                continue
+            seen_p.add(mid)
+            par_plus_ids.append(mid)
+
+        if not par_plus_ids:
+            return list(verified_ids[:k_out])
+
+        scores: Dict[str, float] = {}
+        for r, mid in enumerate(verified_ids[: max(k_out * 3, 150)], start=1):
+            if allowed_hard_set is not None and mid not in allowed_hard_set:
+                continue
+            scores[mid] = scores.get(mid, 0.0) + 0.54 / (12.0 + r)
+        for r, mid in enumerate(par_plus_ids, start=1):
+            scores[mid] = scores.get(mid, 0.0) + 0.46 / (10.0 + r)
+
+        ranked = sorted(
+            scores.keys(),
+            key=lambda mid: (
+                1 if mid in seen_ids else 0,
+                -scores[mid],
+                -(self.kg.movies[mid].imdb_rating or 0.0),
+                -self.kg.movies[mid].imdb_votes,
+            ),
+        )
+        return ranked[:k_out]
+
     def run_turn(
         self,
         conversation: str,
@@ -454,7 +533,12 @@ class ARGOSNSPipeline:
                 if self.config.verifier_mode == "neuro_symbolic"
                 else ConstraintSet(symbolic=list(active_constraints.symbolic))
             )
-            ver_report = self.ns_verifier.verify(candidate_ids, ver_c)
+            ver_report = self.ns_verifier.verify(
+                candidate_ids,
+                ver_c,
+                tier_gated=self.config.tier_gated_verifier,
+                force_hard=(explicit_constraints is not None),
+            )
             verified_ids = list(ver_report.approved_ids)
 
             # Important: if retrieval pool missed valid KG items that DO exist in the full KG,
@@ -573,11 +657,42 @@ class ARGOSNSPipeline:
             verified_ids = list(candidate_ids)
 
         # ------------------------------------------------------------------
-        # Stage 6: Two-Stage Decoupled Reranking (preserving full top_k depth!)
+        # Stage 6: Constraint-Grounded Generative Refinement (Par+) or Reranking
         # ------------------------------------------------------------------
         t_rr = time.perf_counter()
+        allowed_hard = self._compute_allowed_hard_set(ver_report, relax_result, active_constraints, excl_ids)
         if self.config.reranker_mode == "none" or not verified_ids:
             final_ids = verified_ids[:k_out]
+        elif self.config.reranker_mode == "generative_refine":
+            is_infeas = relax_result is not None and relax_result.status == "infeasible_core"
+            if is_infeas or not self.reranker.use_llm_stage2 or len(verified_ids) <= 1:
+                final_ids = verified_ids[:k_out]
+            else:
+                hint_titles = (
+                    [self.kg.movies[m].display_title for m in verified_ids[:15] if m in self.kg.movies]
+                    if self.config.enable_signal_rerank
+                    else []
+                )
+                exem = ret_out.exemplars if self.config.enable_signal_rerank else ()
+                cons_strs = (
+                    [c.to_human_str() for c in effective_constraints.active_symbolic()]
+                    if (allowed_hard is not None and effective_constraints is not None)
+                    else []
+                )
+                par_plus_titles = self.llm.generative_refine(
+                    conversation=conversation,
+                    cf_hint_titles=hint_titles,
+                    exemplars=exem,
+                    active_constraints=cons_strs,
+                )
+                final_ids = self._fuse_generative_refine(
+                    verified_ids=verified_ids,
+                    raw_par_plus_titles=par_plus_titles,
+                    excl_ids=excl_ids,
+                    seen_ids=seen_ids,
+                    allowed_hard_set=allowed_hard,
+                    k_out=k_out,
+                )
         elif self.config.reranker_mode == "stage1_only":
             prev_s2 = self.reranker.use_llm_stage2
             self.reranker.use_llm_stage2 = False
@@ -696,7 +811,9 @@ class ARGOSNSPipeline:
         # Stages 2 & 3: Parallel Multi-Stream Retrieval + Dynamic WRRF
         # ------------------------------------------------------------------
         active_cs_list: List[ConstraintSet] = []
+        explicit_flags: List[bool] = []
         excl_ids_list: List[Set[str]] = []
+        seen_ids_list: List[Set[str]] = []
         ret_outs: List[HybridRetrievalOutput] = []
         cand_ids_list: List[List[str]] = []
 
@@ -704,6 +821,7 @@ class ARGOSNSPipeline:
             prof = profiles[i]
             assert prof is not None
             explicit_cs = it.get("explicit_constraints")
+            explicit_flags.append(explicit_cs is not None)
             active_cs = explicit_cs if explicit_cs is not None else prof.constraints
             active_cs_list.append(active_cs)
 
@@ -731,6 +849,7 @@ class ARGOSNSPipeline:
             if explicit_cs is None and not asking_about_seen:
                 for lm in liked_movies:
                     seen_ids.update(self.kg.resolve_title(lm)[:1])
+            seen_ids_list.append(seen_ids)
 
             ret_out = self.retriever.retrieve(
                 semantic_queries=prof.semantic_queries or [prof.user_preferences],
@@ -768,7 +887,12 @@ class ARGOSNSPipeline:
                     if self.config.verifier_mode == "neuro_symbolic"
                     else ConstraintSet(symbolic=list(active_cs.symbolic))
                 )
-                vr = self.ns_verifier.verify(cand_ids_list[i], ver_c)
+                vr = self.ns_verifier.verify(
+                    cand_ids_list[i],
+                    ver_c,
+                    tier_gated=self.config.tier_gated_verifier,
+                    force_hard=explicit_flags[i],
+                )
                 v_ids = list(vr.approved_ids)
                 if vr.requires_relaxation and active_cs.active_symbolic():
                     exact_kg = evaluate_constraint_conjunction(self.kg, active_cs.active_symbolic()) - excl_ids_list[i]
@@ -932,19 +1056,62 @@ class ARGOSNSPipeline:
                 verified_ids_list[i] = list(cand_ids_list[i])
 
         # ------------------------------------------------------------------
-        # Stage 6: Flat-Batched Stage-1 BF16 Cross-Encoder + Batched Stage-2 LLM
+        # Stage 6: Batched Generative Refinement (Par+) or Two-Stage Reranking
         # ------------------------------------------------------------------
         k_outs = [int(it.get("top_k") or self.config.top_k) for it in items]
         stage1_kept_list: List[List[str]] = [[] for _ in range(n)]
         final_ids_list: List[List[str]] = [[] for _ in range(n)]
         s1_ms_list: List[float] = [0.0] * n
+        s2_ms_list: List[float] = [0.0] * n
 
         s2_idx: List[int] = []
-        s2_payloads: List[Tuple[str, str, Sequence[Any], int]] = []
+        s2_payloads: List[Tuple[Any, ...]] = []
 
         if self.config.reranker_mode == "none":
             for i in range(n):
                 final_ids_list[i] = verified_ids_list[i][: k_outs[i]]
+        elif self.config.reranker_mode == "generative_refine":
+            allowed_hard_list = [
+                self._compute_allowed_hard_set(ver_reports[i], relax_results[i], active_cs_list[i], excl_ids_list[i])
+                for i in range(n)
+            ]
+            gr_idx: List[int] = []
+            gr_payloads: List[Tuple[str, Sequence[str], Sequence[Tuple[str, str]], Sequence[str]]] = []
+            for i in range(n):
+                v_ids = verified_ids_list[i]
+                rr_i = relax_results[i]
+                is_infeas = rr_i is not None and rr_i.status == "infeasible_core"
+                if is_infeas or not self.reranker.use_llm_stage2 or len(v_ids) <= 1:
+                    final_ids_list[i] = v_ids[: k_outs[i]]
+                else:
+                    hint_titles = (
+                        [self.kg.movies[m].display_title for m in v_ids[:15] if m in self.kg.movies]
+                        if self.config.enable_signal_rerank
+                        else []
+                    )
+                    exem = ret_outs[i].exemplars if self.config.enable_signal_rerank else ()
+                    cons_strs = (
+                        [c.to_human_str() for c in effective_cs_list[i].active_symbolic()]
+                        if allowed_hard_list[i] is not None
+                        else []
+                    )
+                    gr_idx.append(i)
+                    gr_payloads.append((str(items[i]["conversation"]), hint_titles, exem, cons_strs))
+            if gr_payloads:
+                t_gr = time.perf_counter()
+                titles_batch, gr_usages = self.llm.generative_refine_batch(gr_payloads)
+                per_gr_ms = (time.perf_counter() - t_gr) * 1000.0 / len(gr_idx)
+                for idx, raw_titles, u in zip(gr_idx, titles_batch, gr_usages):
+                    _acc_usage(per_usage[idx], u)
+                    final_ids_list[idx] = self._fuse_generative_refine(
+                        verified_ids=verified_ids_list[idx],
+                        raw_par_plus_titles=raw_titles,
+                        excl_ids=excl_ids_list[idx],
+                        seen_ids=seen_ids_list[idx],
+                        allowed_hard_set=allowed_hard_list[idx],
+                        k_out=k_outs[idx],
+                    )
+                    s2_ms_list[idx] = per_gr_ms
         else:
             force_ce = False if self.config.reranker_mode == "llm_only" else None
             s1_queries = [profiles[i].user_preferences for i in range(n)]  # type: ignore[union-attr]
@@ -973,7 +1140,6 @@ class ARGOSNSPipeline:
                     s2_idx.append(i)
                     s2_payloads.append((str(items[i]["conversation"]), prof.user_preferences, shortlist_nodes, req_k, c_sig, exem))
 
-        s2_ms_list: List[float] = [0.0] * n
         if s2_payloads:
             if self.config.reranker_mode == "llm_only" and self.config.matched_compute_n > 1:
                 orig_seed = getattr(self.llm, "seed", 42)

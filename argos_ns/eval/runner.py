@@ -602,6 +602,7 @@ def main() -> None:
                 item_embeddings=sem._embeddings,
                 movie_ids=sem.movie_ids,
                 precomputed_dlg_emb=collab._dlg_emb,
+                precomputed_last_emb=collab._last_emb,
                 fit_neural_cf=True,
                 seed=args.seed,
             )
@@ -704,13 +705,14 @@ def main() -> None:
                 f"TailR@10={summ.get('tail_recall@10', 0):.4f} Lat={summ['latency_mean_ms']:.1f}ms"
             )
 
-        # Paired significance tests vs grace_local
-        if "grace_local" in run_paths:
-            for target_cfg in ("argos_ns", "argos_ns_calibrated"):
-                if target_cfg in run_paths:
-                    sig = compare_runs(run_paths[target_cfg], run_paths["grace_local"])
-                    with open(out_root / ds / f"sig_{target_cfg}_vs_grace.json", "w") as f:
-                        json.dump(sig, f, indent=2)
+        # Paired significance tests against all main baselines
+        for base_cfg in ("grace_local", "grace_matched_compute", "zero_shot_llm", "argos_v1", "macs_style"):
+            if base_cfg in run_paths:
+                for target_cfg in ("argos_ns", "argos_ns_calibrated"):
+                    if target_cfg in run_paths and target_cfg != base_cfg:
+                        sig = compare_runs(run_paths[target_cfg], run_paths[base_cfg])
+                        with open(out_root / ds / f"sig_{target_cfg}_vs_{base_cfg}.json", "w") as f:
+                            json.dump(sig, f, indent=2)
 
         tex = generate_latex_table(
             summary_rows,

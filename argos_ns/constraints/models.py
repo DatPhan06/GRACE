@@ -200,5 +200,6 @@ class VerificationReport:
     symbolic_pass_count: int = 0
     semantic_pass_count: int = 0
     requires_relaxation: bool = False
+    hard_enforced: bool = True
     symbolic_latency_ms: float = 0.0
     semantic_latency_ms: float = 0.0

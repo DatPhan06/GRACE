@@ -172,8 +172,14 @@ class HybridRetriever:
         seen_set = set(seen_ids or ())
         par_excl = excl | seen_set
 
-        # 1. Semantic stream (Multi-query or single query for ablation)
+        # 1. Semantic stream (Multi-query + immediate last-turn anchor, or single query for ablation)
         eff_queries = list(semantic_queries) if use_multi_query else list(semantic_queries[:1])
+        if use_multi_query and dialog_text:
+            lines = [ln.strip() for ln in dialog_text.splitlines() if ln.strip()]
+            if lines:
+                last_focus = " ".join(lines[-2:])[-320:]
+                if last_focus and last_focus not in eff_queries:
+                    eff_queries.append(last_focus)
         sem_list = self.semantic.retrieve(eff_queries, top_k=n_stream)
 
         # 2. Structured KG stream (evaluates all active symbolic constraints)

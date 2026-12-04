@@ -214,17 +214,21 @@ class ClosedFormItemCF:
 
 
 class DualSpaceSBProjector:
-    """Lightweight Dual-Space Semantic-Behavioral Neural Retriever (~1.8M params).
+    """Multi-View Dual-Space Semantic-Behavioral Ensemble (3-seed MV-SBNet, ~2.2M params/member).
 
-    Trains strictly on `train_records` in ~8-15 seconds on GPU (zero LLM fine-tuning).
-    Generalizes to long-tail / unseen movies via the BGE Semantic-KG item head while
-    capturing ReDial/INSPIRED behavioral taste transitions via the collaborative head.
+    Trains strictly on `train_records` in ~12-16 seconds on GPU (zero LLM fine-tuning).
+    Fuses full-conversation intent (u_full), immediate last-2-turn focus (u_last),
+    mentioned seed-movie embeddings (u_seed), and KG genre cues (u_genre) against:
+      1. KG-Semantic item head (zero cold-start failure on long-tail movies!)
+      2. Collaborative behavioral factor head (captures dataset taste transitions)
+      3. Direct last-turn semantic residual (anchors immediate turn clues)
     """
 
-    def __init__(self, hidden_dim: int = 512, dropout: float = 0.35) -> None:
+    def __init__(self, hidden_dim: int = 512, dropout: float = 0.38, n_ensemble: int = 3) -> None:
         self.hidden_dim = hidden_dim
         self.dropout = dropout
-        self._model: Any = None
+        self.n_ensemble = max(1, int(n_ensemble))
+        self._models: List[Any] = []
         self._device: Any = None
         self._item_emb_t: Any = None
         self._genre2idx: Dict[str, int] = {}
@@ -241,11 +245,12 @@ class DualSpaceSBProjector:
         ctx_seed_lists: Sequence[Sequence[int]],
         dlg_texts: Sequence[str],
         tgt_indices: Sequence[int],
+        last_embeddings: Optional[np.ndarray] = None,
         cache_dir: Optional[Path | str] = None,
         tag_extra: str = "",
         seed: int = 42,
     ) -> Dict[str, Any]:
-        """Train lightweight dual-space projector strictly on train split (internal 90/10 val)."""
+        """Train 3-seed Multi-View MV-SBNet ensemble strictly on train split (internal 90/10 val)."""
         try:
             import torch
             import torch.nn as nn
@@ -265,8 +270,14 @@ class DualSpaceSBProjector:
 
         dev = torch.device("cuda")
         self._device = dev
+        e_full = dlg_embeddings.astype(np.float32, copy=False)
+        e_last = (
+            last_embeddings.astype(np.float32, copy=False)
+            if (last_embeddings is not None and len(last_embeddings) == n_tr)
+            else e_full
+        )
 
-        # Build input feature matrix X = [u_dlg (D), u_seed (D), u_genre (G)]
+        # Build multi-view input feature matrix X = [u_full (D), u_last (D), u_seed (D), u_genre (G)]
         X_seed = np.zeros((n_tr, emb_dim), dtype=np.float32)
         X_genre = np.zeros((n_tr, n_genres), dtype=np.float32)
         for i in range(n_tr):
@@ -278,130 +289,143 @@ class DualSpaceSBProjector:
                     X_seed[i] = mean_e / nrm
             X_genre[i] = _build_genre_vector(kg, self._mids, self._genre2idx, dlg_texts[i], s_idx)
 
-        X_all = np.concatenate([dlg_embeddings.astype(np.float32), X_seed, X_genre], axis=1)
+        X_all = np.concatenate([e_full, e_last, X_seed, X_genre], axis=1)
         y_all = np.array(tgt_indices, dtype=np.int64)
 
-        class _SBNet(nn.Module):
+        class _MVSBNet(nn.Module):
             def __init__(self, in_dim: int, d_emb: int, n_cls: int, h_dim: int, drop: float) -> None:
                 super().__init__()
+                self.d_emb = d_emb
                 self.fc1 = nn.Linear(in_dim, h_dim)
                 self.ln1 = nn.LayerNorm(h_dim)
                 self.drop = nn.Dropout(drop)
                 self.fc2 = nn.Linear(h_dim, h_dim)
-                self.skip = nn.Linear(d_emb, h_dim, bias=False)
+                self.skip_full = nn.Linear(d_emb, h_dim, bias=False)
+                self.skip_last = nn.Linear(d_emb, h_dim, bias=False)
                 self.ln2 = nn.LayerNorm(h_dim)
                 self.item_proj = nn.Linear(d_emb, h_dim, bias=False)
                 self.cf_emb = nn.Parameter(torch.zeros(n_cls, h_dim))
                 nn.init.normal_(self.cf_emb, std=0.02)
                 self.item_bias = nn.Parameter(torch.zeros(n_cls))
                 self.logit_scale = nn.Parameter(torch.tensor(12.0))
-                self.d_emb = d_emb
-
-            def encode_query(self, x: torch.Tensor) -> torch.Tensor:
-                h = self.drop(F.gelu(self.ln1(self.fc1(x))))
-                h = self.ln2(self.fc2(h) + self.skip(x[:, : self.d_emb]))
-                return h
+                self.sem_res_w = nn.Parameter(torch.tensor(3.0))
 
             def forward(self, x: torch.Tensor, item_e: torch.Tensor) -> torch.Tensor:
-                h = self.encode_query(x)
+                u_full = x[:, : self.d_emb]
+                u_last = x[:, self.d_emb : 2 * self.d_emb]
+                h = self.drop(F.gelu(self.ln1(self.fc1(x))))
+                h = self.ln2(self.fc2(h) + self.skip_full(u_full) + self.skip_last(u_last))
                 h_n = F.normalize(h, dim=-1)
                 e_n = F.normalize(self.item_proj(item_e), dim=-1)
                 scale = torch.clamp(self.logit_scale, 1.0, 30.0)
                 sem_logits = scale * (h_n @ e_n.t())
                 cf_logits = h @ self.cf_emb.t() + self.item_bias
-                return sem_logits + cf_logits
+                direct_sem = torch.clamp(self.sem_res_w, 0.0, 15.0) * (u_last @ item_e.t())
+                return sem_logits + cf_logits + direct_sem
 
-        torch.manual_seed(seed)
-        np.random.seed(seed)
-        model = _SBNet(X_all.shape[1], emb_dim, n_items, self.hidden_dim, self.dropout).to(dev)
         item_e_t = torch.from_numpy(item_embeddings.astype(np.float32)).to(dev)
         self._item_emb_t = item_e_t
+        ens_seeds = [seed + off for off in (0, 60, 160)[: self.n_ensemble]]
 
-        # Optional checkpoint cache keyed by dataset + n_tr + tag
+        # Disk cache keyed by dataset + n_tr + n_items + ensemble size + tag
         ckpt_path = None
         if cache_dir is not None:
             cdir = Path(cache_dir)
             cdir.mkdir(parents=True, exist_ok=True)
-            h_tag = hashlib.md5(f"sbv1:{kg.dataset_name}:{n_tr}:{n_items}:{tag_extra}:{seed}".encode()).hexdigest()[:12]
-            ckpt_path = cdir / f"sb_proj_{kg.dataset_name}_{h_tag}.pt"
+            h_tag = hashlib.md5(
+                f"mvsbv2:{kg.dataset_name}:{n_tr}:{n_items}:{self.n_ensemble}:{tag_extra}:{seed}".encode()
+            ).hexdigest()[:12]
+            ckpt_path = cdir / f"mvsb_ens{self.n_ensemble}_{kg.dataset_name}_{h_tag}.pt"
             if ckpt_path.exists():
-                model.load_state_dict(torch.load(ckpt_path, map_location=dev, weights_only=True))
-                model.eval()
-                self._model = model
+                states = torch.load(ckpt_path, map_location=dev, weights_only=True)
+                loaded_models = []
+                for st_dict in states:
+                    m = _MVSBNet(X_all.shape[1], emb_dim, n_items, self.hidden_dim, self.dropout).to(dev)
+                    m.load_state_dict(st_dict)
+                    m.eval()
+                    loaded_models.append(m)
+                self._models = loaded_models
                 self.is_fitted = True
-                return {"sb_fitted": 1, "sb_cached": 1, "train_examples": n_tr}
+                return {"sb_fitted": 1, "sb_cached": 1, "n_ensemble": len(loaded_models), "train_examples": n_tr}
 
-        # Internal 90/10 train/val split strictly inside train_records (zero test leakage!)
-        perm = np.random.RandomState(seed).permutation(n_tr)
-        val_n = max(50, int(0.10 * n_tr))
-        val_idx = perm[:val_n]
-        tr_idx = perm[val_n:]
-
-        X_tr_t = torch.from_numpy(X_all[tr_idx]).to(dev)
-        y_tr_t = torch.from_numpy(y_all[tr_idx]).to(dev)
-        X_va_t = torch.from_numpy(X_all[val_idx]).to(dev)
-        y_va_t = torch.from_numpy(y_all[val_idx]).to(dev)
-
-        epochs = 28 if n_tr >= 5000 else 45
+        models: List[Any] = []
+        val_r10s: List[float] = []
+        epochs = 26 if n_tr >= 5000 else 45
         bs = 512 if n_tr >= 5000 else 128
-        lr = 2.5e-3 if n_tr >= 5000 else 1.8e-3
-        wd = 2e-2 if n_tr >= 5000 else 5e-2
-
-        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
-
-        best_val_r10 = -1.0
-        best_state = None
+        lr = 2.2e-3 if n_tr >= 5000 else 1.5e-3
+        wd = 2.5e-2 if n_tr >= 5000 else 6.0e-2
         patience = 7
-        bad = 0
 
-        for ep in range(epochs):
-            model.train()
-            order = torch.randperm(len(tr_idx), device=dev)
-            for st in range(0, len(tr_idx), bs):
-                b_i = order[st : st + bs]
-                opt.zero_grad(set_to_none=True)
-                logits = model(X_tr_t[b_i], item_e_t)
-                loss = F.cross_entropy(logits, y_tr_t[b_i], label_smoothing=0.10)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-                opt.step()
-            sched.step()
+        for m_seed in ens_seeds:
+            torch.manual_seed(m_seed)
+            np.random.seed(m_seed)
+            perm = np.random.RandomState(m_seed).permutation(n_tr)
+            val_n = max(80, int(0.10 * n_tr))
+            val_idx = perm[:val_n]
+            tr_idx = perm[val_n:]
 
-            # Evaluate internal val R@10
-            model.eval()
-            with torch.no_grad():
-                va_hits = 0
-                for st in range(0, len(val_idx), 512):
-                    lg = model(X_va_t[st : st + 512], item_e_t)
-                    top10 = torch.topk(lg, k=min(10, n_items), dim=-1).indices
-                    va_hits += int((top10 == y_va_t[st : st + 512].unsqueeze(1)).any(dim=1).sum().item())
-                val_r10 = va_hits / max(len(val_idx), 1)
-            if val_r10 > best_val_r10 + 1e-4:
-                best_val_r10 = val_r10
-                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-                bad = 0
-            else:
-                bad += 1
-                if bad >= patience:
-                    break
+            X_tr_t = torch.from_numpy(X_all[tr_idx]).to(dev)
+            y_tr_t = torch.from_numpy(y_all[tr_idx]).to(dev)
+            X_va_t = torch.from_numpy(X_all[val_idx]).to(dev)
+            y_va_t = torch.from_numpy(y_all[val_idx]).to(dev)
 
-        if best_state is not None:
-            model.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
-        model.eval()
+            net = _MVSBNet(X_all.shape[1], emb_dim, n_items, self.hidden_dim, self.dropout).to(dev)
+            opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=wd)
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+
+            best_val_r10 = -1.0
+            best_state = None
+            bad = 0
+
+            for _ in range(epochs):
+                net.train()
+                order = torch.randperm(len(tr_idx), device=dev)
+                for st in range(0, len(tr_idx), bs):
+                    b_i = order[st : st + bs]
+                    opt.zero_grad(set_to_none=True)
+                    logits = net(X_tr_t[b_i], item_e_t)
+                    loss = F.cross_entropy(logits, y_tr_t[b_i], label_smoothing=0.10)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
+                    opt.step()
+                sched.step()
+
+                net.eval()
+                with torch.no_grad():
+                    va_hits = 0
+                    for st in range(0, len(val_idx), 512):
+                        lg = net(X_va_t[st : st + 512], item_e_t)
+                        top10 = torch.topk(lg, k=min(10, n_items), dim=-1).indices
+                        va_hits += int((top10 == y_va_t[st : st + 512].unsqueeze(1)).any(dim=1).sum().item())
+                    val_r10 = va_hits / max(len(val_idx), 1)
+                if val_r10 > best_val_r10 + 1e-4:
+                    best_val_r10 = val_r10
+                    best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+                    bad = 0
+                else:
+                    bad += 1
+                    if bad >= patience:
+                        break
+
+            if best_state is not None:
+                net.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
+            net.eval()
+            models.append(net)
+            val_r10s.append(best_val_r10)
+            del X_tr_t, y_tr_t, X_va_t, y_va_t
+
         if ckpt_path is not None:
-            torch.save(model.state_dict(), ckpt_path)
-
-        del X_tr_t, y_tr_t, X_va_t, y_va_t
+            torch.save([{k: v.detach().cpu() for k, v in m.state_dict().items()} for m in models], ckpt_path)
         torch.cuda.empty_cache()
 
-        self._model = model
+        self._models = models
         self.is_fitted = True
         return {
             "sb_fitted": 1,
             "sb_cached": 0,
+            "n_ensemble": len(models),
             "train_examples": n_tr,
-            "internal_val_r10": round(best_val_r10, 4),
+            "internal_val_r10_mean": round(float(np.mean(val_r10s)), 4),
         }
 
     def score_query(
@@ -412,13 +436,16 @@ class DualSpaceSBProjector:
         dialog_text: str,
         seed_orig_indices: Sequence[int],
         exclude_orig_indices: Set[int],
+        last_emb: Optional[np.ndarray] = None,
         top_k: int = 150,
     ) -> List[Tuple[int, float]]:
-        if not self.is_fitted or self._model is None or self._item_emb_t is None:
+        if not self.is_fitted or not self._models or self._item_emb_t is None:
             return []
         import torch
 
         emb_dim = item_embeddings.shape[1]
+        u_full = dlg_emb.astype(np.float32).ravel()
+        u_last = last_emb.astype(np.float32).ravel() if last_emb is not None else u_full
         u_seed = np.zeros(emb_dim, dtype=np.float32)
         if seed_orig_indices:
             mean_e = item_embeddings[list(seed_orig_indices)].mean(axis=0)
@@ -426,15 +453,22 @@ class DualSpaceSBProjector:
             if nrm > 1e-6:
                 u_seed = mean_e / nrm
         u_genre = _build_genre_vector(kg, self._mids, self._genre2idx, dialog_text, seed_orig_indices)
-        x = np.concatenate([dlg_emb.astype(np.float32).ravel(), u_seed, u_genre])[None, :]
+        x = np.concatenate([u_full, u_last, u_seed, u_genre])[None, :]
 
         with torch.no_grad():
             x_t = torch.from_numpy(x).to(self._device)
-            logits = self._model(x_t, self._item_emb_t)[0]
-            if exclude_orig_indices:
-                excl_t = torch.tensor(sorted(exclude_orig_indices), dtype=torch.long, device=self._device)
-                logits[excl_t] = -1e9
-            probs = torch.softmax(logits, dim=-1)
-            k = min(top_k, logits.shape[0])
-            vals, idxs = torch.topk(probs, k=k)
+            excl_t = (
+                torch.tensor(sorted(exclude_orig_indices), dtype=torch.long, device=self._device)
+                if exclude_orig_indices
+                else None
+            )
+            probs_sum = torch.zeros(self._item_emb_t.shape[0], device=self._device)
+            for net in self._models:
+                logits = net(x_t, self._item_emb_t)[0]
+                if excl_t is not None:
+                    logits[excl_t] = -1e9
+                probs_sum += torch.softmax(logits, dim=-1)
+            probs_avg = probs_sum / len(self._models)
+            k = min(top_k, probs_avg.shape[0])
+            vals, idxs = torch.topk(probs_avg, k=k)
             return [(int(i), float(v)) for i, v in zip(idxs.cpu().tolist(), vals.cpu().tolist())]

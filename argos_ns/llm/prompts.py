@@ -21,9 +21,9 @@ Analyze the full conversation history to determine what movie best fits the user
     }
   Operator & priority rules:
     - Use op="all" when BOTH/ALL listed values must co-occur (e.g., "history and biography", "starring BOTH X and Y"); use op="hop2_collab" for "collaborators / co-stars / directors of X"; use op="not_in" for exclusions ("NO horror"); use op="max_mpaa" for age limits ("PG or G", "for kids").
-    - "core": non-negotiable/strictly insisted requirements, explicit exclusions (not_in), family/kids age safety limits (max_mpaa), primary requested genre, or explicitly insisted director/collaborator.
+    - "core": non-negotiable/strictly insisted requirements ("strictly", "must", "insist", "not negotiable"), explicit exclusions (not_in), family/kids age safety limits (max_mpaa), explicitly requested director or 2-hop collaborator, OR primary genre WHEN combined with other explicit filters (multi-constraint request).
     - "soft": year/decade bounds, IMDb rating thresholds, conjunctive co-star pairs ("starring BOTH X and Y"), or negotiable entity filters.
-    - "optional": runtime limits, studio, country, language, award mentions, or "ideally/preferably" thresholds.
+    - "optional": runtime limits, studio, country, language, award mentions, "ideally/preferably" thresholds, OR a standalone casual genre preference in open-ended chat with no other explicit filters.
   Use ONLY canonical genres from this KG list when field="genre": {available_genres}.
   STRICT RULE: Only extract a symbolic_constraint when the user explicitly filters or restricts by that attribute (e.g., "no horror", "after 2010", "for kids", "directed by Nolan", "IMDb over 7.5"). Do NOT fabricate strict symbolic filters from casual mentions or vague tastes (leave symbolic_constraints empty if no explicit constraint was stated).
 - "semantic_constraints": list of open-world subjective/pragmatic constraints not expressible as KG columns (e.g. {"predicate": "uplifting happy ending", "negated": false, "priority": "soft"}). Leave empty if none.
@@ -87,6 +87,29 @@ ZERO_SHOT_USER_PROMPT = """Conversation:
 
 Return ONLY the JSON object with "titles"."""
 
+GENERATIVE_REFINE_SYSTEM_PROMPT = """You are an expert Conversational Movie Recommender grounded in a curated Knowledge Graph catalog.
+Analyze the full conversation — paying special attention to the immediate target slot (@SUGGESTED_MOVIE or [SUGGESTED_MOVIE]), explicit clues in the last turns, liked movies, tone, era, active constraints, and the provided similar past conversations and collaborative catalog hints.
+Output a single valid JSON object: {"titles": ["Movie Title (Year)", ...]} with 50 distinct real movie titles ordered best-first.
+Rules:
+1. Combine strong collaborative hints (when they fit the dialogue!) WITH your own deep movie knowledge (franchises, sequels, actors, directors, era, mood).
+2. Strictly satisfy all listed Active Constraints if any are present.
+3. Unless the final turn explicitly asks about a movie the user already watched (e.g., "How did you like [SUGGESTED_MOVIE]"), recommend UNSEEN movies rather than repeating titles the user already watched.
+4. Return ONLY valid JSON with key "titles"."""
+
+GENERATIVE_REFINE_USER_PROMPT = """Conversation:
+{conversation}
+
+Active Constraints:
+{constraints_block}
+
+Similar Past Conversations (collaborative taste calibration):
+{exemplars_block}
+
+Top Collaborative & KG-Verified Catalog Hints:
+{cf_hints}
+
+Return ONLY the JSON object {"titles": [...]} with 50 best-matching movies ordered best-first."""
+
 
 def compute_prompt_bundle_hash() -> str:
     """Deterministic SHA256 digest of all prompt templates for run-level traceability."""
@@ -96,6 +119,8 @@ def compute_prompt_bundle_hash() -> str:
             PROFILER_USER_PROMPT,
             RERANKER_SYSTEM_PROMPT,
             RERANKER_USER_PROMPT,
+            GENERATIVE_REFINE_SYSTEM_PROMPT,
+            GENERATIVE_REFINE_USER_PROMPT,
             PURE_LLM_CRITIC_SYSTEM_PROMPT,
             PURE_LLM_RELAX_SYSTEM_PROMPT,
             ZERO_SHOT_SYSTEM_PROMPT,
