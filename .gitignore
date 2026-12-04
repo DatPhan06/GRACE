@@ -29,3 +29,12 @@ indent.log
 # LaTeX output / archives
 latex/GRACE.pdf
 latex/*.zip
+
+# ARGOS-NS tests (override legacy test* rule) and experiment caches
+!argos_ns/tests/
+!argos_ns/tests/*.py
+**/__pycache__/
+*.pyc
+experiments/
+*.npy
+.pytest_cache/

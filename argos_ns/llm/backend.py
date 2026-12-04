@@ -1,0 +1,537 @@
+"""Unified Local Open-Weights LLM Backend (vLLM / Transformers / CPU Rule Fallback).
+
+Tracks exact token counts, API/inference call counts, and wall-clock latency for
+reproducible Q1 efficiency reporting with deterministic seed & temperature=0.0.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+from argos_ns.constraints.models import (
+    ConstraintSet,
+    PriorityTier,
+    SemanticConstraint,
+    SymbolicConstraint,
+    SymbolicField,
+    SymbolicOp,
+)
+from argos_ns.kg.engine import KnowledgeGraphEngine
+from argos_ns.kg.schema import MovieNode, normalize_genre, normalize_text, normalize_title
+from argos_ns.llm.prompts import (
+    PROFILER_SYSTEM_PROMPT,
+    PROFILER_USER_PROMPT,
+    PURE_LLM_CRITIC_SYSTEM_PROMPT,
+    PURE_LLM_CRITIC_USER_PROMPT,
+    PURE_LLM_RELAX_SYSTEM_PROMPT,
+    PURE_LLM_RELAX_USER_PROMPT,
+    RERANKER_SYSTEM_PROMPT,
+    RERANKER_USER_PROMPT,
+    ZERO_SHOT_SYSTEM_PROMPT,
+    ZERO_SHOT_USER_PROMPT,
+)
+
+
+@dataclass
+class LLMUsageStats:
+    calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_latency_ms: float = 0.0
+
+    def add(self, prompt_toks: int, comp_toks: int, latency_ms: float) -> None:
+        self.calls += 1
+        self.prompt_tokens += int(prompt_toks)
+        self.completion_tokens += int(comp_toks)
+        self.total_latency_ms += float(latency_ms)
+
+    def reset(self) -> None:
+        self.calls = 0
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.total_latency_ms = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "llm_calls": self.calls,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.prompt_tokens + self.completion_tokens,
+            "llm_latency_ms": round(self.total_latency_ms, 2),
+        }
+
+
+@dataclass
+class ProfileOutput:
+    user_preferences: str
+    liked_movies: List[str] = field(default_factory=list)
+    disliked_movies: List[str] = field(default_factory=list)
+    semantic_queries: List[str] = field(default_factory=list)
+    constraints: ConstraintSet = field(default_factory=ConstraintSet)
+    llm_weights: Dict[str, float] = field(
+        default_factory=lambda: {"w_sem": 0.40, "w_con": 0.30, "w_col": 0.30}
+    )
+
+
+def _extract_json_object(raw: str) -> Dict[str, Any]:
+    """Robustly parse JSON from an LLM completion, tolerating stray fences/text."""
+    text = raw.strip()
+    # Strip markdown code fences if present
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    # Fallback: find outermost {...}
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            obj = json.loads(text[start : end + 1])
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+def _safe_parse_symbolic_list(raw_list: Any) -> List[SymbolicConstraint]:
+    out: List[SymbolicConstraint] = []
+    if not isinstance(raw_list, list):
+        return out
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        try:
+            out.append(SymbolicConstraint.from_dict(item))
+        except Exception:
+            continue
+    return out
+
+
+def _safe_parse_semantic_list(raw_list: Any) -> List[SemanticConstraint]:
+    out: List[SemanticConstraint] = []
+    if not isinstance(raw_list, list):
+        return out
+    for item in raw_list:
+        if not isinstance(item, dict) or not item.get("predicate"):
+            continue
+        try:
+            out.append(SemanticConstraint.from_dict(item))
+        except Exception:
+            continue
+    return out
+
+
+class LocalLLMBackend:
+    """Open-weights local LLM inference wrapper supporting vLLM and HuggingFace Transformers.
+
+    Recommended models for Google Colab GPU:
+      - A100 40GB/80GB: 'Qwen/Qwen2.5-14B-Instruct' (bf16), 'mistralai/Mistral-Nemo-Instruct-2407'
+      - L4 24GB:        'Qwen/Qwen2.5-7B-Instruct' (bf16) or 'Qwen/Qwen2.5-14B-Instruct-AWQ'
+      - T4 16GB:        'Qwen/Qwen2.5-7B-Instruct' (4bit via transformers)
+    """
+
+    def __init__(
+        self,
+        model_name: str = "Qwen/Qwen2.5-14B-Instruct",
+        engine: str = "vllm",
+        temperature: float = 0.0,
+        seed: int = 42,
+        max_model_len: int = 8192,
+        gpu_memory_utilization: float = 0.85,
+        quantization: Optional[str] = None,
+        load_in_4bit: bool = False,
+        tensor_parallel_size: int = 1,
+    ) -> None:
+        self.model_name = model_name
+        self.engine = engine
+        self.temperature = temperature
+        self.seed = seed
+        self.max_model_len = max_model_len
+        self.gpu_memory_utilization = gpu_memory_utilization
+        self.quantization = quantization
+        self.load_in_4bit = load_in_4bit
+        self.tensor_parallel_size = tensor_parallel_size
+        self.usage = LLMUsageStats()
+
+        self._llm = None
+        self._tokenizer = None
+        self._init_engine()
+
+    def _init_engine(self) -> None:
+        if self.engine == "vllm":
+            from vllm import LLM
+
+            kwargs: Dict[str, Any] = {
+                "model": self.model_name,
+                "max_model_len": self.max_model_len,
+                "gpu_memory_utilization": self.gpu_memory_utilization,
+                "tensor_parallel_size": self.tensor_parallel_size,
+                "seed": self.seed,
+                "trust_remote_code": True,
+            }
+            if self.quantization:
+                kwargs["quantization"] = self.quantization
+            self._llm = LLM(**kwargs)
+            self._tokenizer = self._llm.get_tokenizer()
+        elif self.engine == "transformers":
+            import torch
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+
+            self._tokenizer = AutoTokenizer.from_pretrained(self.model_name, trust_remote_code=True)
+            model_kwargs: Dict[str, Any] = {
+                "device_map": "auto",
+                "trust_remote_code": True,
+            }
+            if self.load_in_4bit:
+                from transformers import BitsAndBytesConfig
+
+                model_kwargs["quantization_config"] = BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_compute_dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16,
+                    bnb_4bit_quant_type="nf4",
+                )
+            else:
+                model_kwargs["torch_dtype"] = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            self._llm = AutoModelForCausalLM.from_pretrained(self.model_name, **model_kwargs)
+        else:
+            raise ValueError(f"Unsupported engine: {self.engine}")
+
+    def _format_chat(self, system_prompt: str, user_prompt: str) -> str:
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        return self._tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+
+    def generate_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_new_tokens: int = 768,
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> str:
+        temp = self.temperature if temperature is None else temperature
+        cur_seed = self.seed if seed is None else seed
+        formatted = self._format_chat(system_prompt, user_prompt)
+        t0 = time.perf_counter()
+
+        if self.engine == "vllm":
+            from vllm import SamplingParams
+
+            params = SamplingParams(
+                temperature=temp,
+                top_p=1.0 if temp == 0.0 else 0.9,
+                max_tokens=max_new_tokens,
+                seed=cur_seed,
+            )
+            outputs = self._llm.generate([formatted], params, use_tqdm=False)
+            out = outputs[0]
+            text = out.outputs[0].text
+            p_toks = len(out.prompt_token_ids)
+            c_toks = len(out.outputs[0].token_ids)
+        else:
+            import torch
+
+            inputs = self._tokenizer(formatted, return_tensors="pt").to(self._llm.device)
+            p_toks = int(inputs["input_ids"].shape[1])
+            gen_kwargs: Dict[str, Any] = {
+                "max_new_tokens": max_new_tokens,
+                "do_sample": temp > 0.0,
+                "pad_token_id": self._tokenizer.eos_token_id,
+            }
+            if temp > 0.0:
+                gen_kwargs["temperature"] = temp
+                gen_kwargs["top_p"] = 0.9
+            with torch.no_grad():
+                out_ids = self._llm.generate(**inputs, **gen_kwargs)
+            new_ids = out_ids[0][p_toks:]
+            c_toks = int(new_ids.shape[0])
+            text = self._tokenizer.decode(new_ids, skip_special_tokens=True)
+
+        self.usage.add(p_toks, c_toks, (time.perf_counter() - t0) * 1000.0)
+        return text
+
+    # ------------------------------------------------------------------
+    # High-level Task Methods
+    # ------------------------------------------------------------------
+
+    def profile_conversation(
+        self,
+        conversation: str,
+        available_genres: Sequence[str],
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> ProfileOutput:
+        sys_p = PROFILER_SYSTEM_PROMPT.replace("{available_genres}", ", ".join(sorted(available_genres)))
+        usr_p = PROFILER_USER_PROMPT.format(conversation=conversation)
+        raw = self.generate_text(sys_p, usr_p, max_new_tokens=768, temperature=temperature, seed=seed)
+        data = _extract_json_object(raw)
+
+        user_pref = str(data.get("user_preferences") or conversation[-300:])
+        liked = [str(x).strip() for x in data.get("liked_movies", []) if str(x).strip()]
+        disliked = [str(x).strip() for x in data.get("disliked_movies", []) if str(x).strip()]
+        sem_q = [str(x).strip() for x in data.get("semantic_queries", []) if str(x).strip()]
+        if not sem_q:
+            sem_q = [user_pref]
+
+        sym_c = _safe_parse_symbolic_list(data.get("symbolic_constraints", []))
+        sem_c = _safe_parse_semantic_list(data.get("semantic_constraints", []))
+
+        raw_w = data.get("llm_weights", {})
+        if isinstance(raw_w, dict):
+            llm_w = {
+                "w_sem": float(raw_w.get("w_sem", 0.40)),
+                "w_con": float(raw_w.get("w_con", 0.30)),
+                "w_col": float(raw_w.get("w_col", 0.30)),
+            }
+        else:
+            llm_w = {"w_sem": 0.40, "w_con": 0.30, "w_col": 0.30}
+
+        return ProfileOutput(
+            user_preferences=user_pref,
+            liked_movies=liked,
+            disliked_movies=disliked,
+            semantic_queries=sem_q[:3],
+            constraints=ConstraintSet(symbolic=sym_c, semantic=sem_c),
+            llm_weights=llm_w,
+        )
+
+    def rerank_shortlist(
+        self,
+        conversation: str,
+        user_preferences: str,
+        candidates: Sequence[MovieNode],
+        top_k: int = 20,
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> List[str]:
+        lines = []
+        for idx, m in enumerate(candidates, start=1):
+            plot_snip = m.plot[:180] + ("..." if len(m.plot) > 180 else "")
+            lines.append(
+                f"{idx}. [ID={m.movie_id}] {m.display_title} | Genres: {', '.join(m.genres)} "
+                f"| Rated: {m.rated or 'N/A'} | IMDb: {m.imdb_rating or 'N/A'} "
+                f"| Dir: {', '.join(m.directors[:2])} | Cast: {', '.join(m.actors[:3])} | Plot: {plot_snip}"
+            )
+        sys_p = RERANKER_SYSTEM_PROMPT.format(top_k=top_k)
+        usr_p = RERANKER_USER_PROMPT.format(
+            conversation=conversation[-1800:],
+            user_preferences=user_preferences,
+            candidates_str="\n".join(lines),
+        )
+        raw = self.generate_text(sys_p, usr_p, max_new_tokens=512, temperature=temperature, seed=seed)
+        data = _extract_json_object(raw)
+        ranked = data.get("ranked_ids", [])
+        if isinstance(ranked, list) and ranked:
+            return [str(x).strip() for x in ranked]
+        return [m.movie_id for m in candidates]
+
+    def critic_filter(
+        self,
+        user_preferences: str,
+        constraints: Sequence[str],
+        candidates: Sequence[MovieNode],
+    ) -> Set[str]:
+        lines = [
+            f"- [ID={m.movie_id}] {m.display_title} | Genres: {', '.join(m.genres)} "
+            f"| Rated: {m.rated or 'N/A'} | IMDb: {m.imdb_rating or 'N/A'} "
+            f"| Runtime: {m.runtime or 'N/A'}m | Dir: {', '.join(m.directors[:2])} "
+            f"| Cast: {', '.join(m.actors[:4])} | Country: {', '.join(m.countries[:2])} "
+            f"| Studio: {', '.join(m.studios[:2])} | Plot: {m.plot[:150]}"
+            for m in candidates
+        ]
+        usr_p = PURE_LLM_CRITIC_USER_PROMPT.format(
+            user_preferences=user_preferences,
+            constraints="; ".join(constraints) if constraints else "None",
+            candidates_str="\n".join(lines),
+        )
+        raw = self.generate_text(PURE_LLM_CRITIC_SYSTEM_PROMPT, usr_p, max_new_tokens=512)
+        data = _extract_json_object(raw)
+        approved = data.get("approved_ids")
+        if isinstance(approved, list):
+            return {str(x).strip() for x in approved}
+        return {m.movie_id for m in candidates}
+
+    def llm_relax_constraints(
+        self,
+        constraints: ConstraintSet,
+        semantic_queries: Sequence[str],
+        critic_reasoning: str,
+    ) -> Tuple[List[SymbolicConstraint], List[str]]:
+        usr_p = PURE_LLM_RELAX_USER_PROMPT.format(
+            constraints_json=json.dumps([c.to_dict() for c in constraints.symbolic], ensure_ascii=False),
+            semantic_queries="; ".join(semantic_queries),
+            critic_reasoning=critic_reasoning,
+        )
+        raw = self.generate_text(PURE_LLM_RELAX_SYSTEM_PROMPT, usr_p, max_new_tokens=512)
+        data = _extract_json_object(raw)
+        new_sym = _safe_parse_symbolic_list(data.get("symbolic_constraints", []))
+        new_q = [str(x).strip() for x in data.get("semantic_queries", []) if str(x).strip()]
+        return (new_sym or constraints.symbolic), (new_q or list(semantic_queries))
+
+    def zero_shot_recommend(self, conversation: str, top_k: int = 50) -> List[str]:
+        sys_p = ZERO_SHOT_SYSTEM_PROMPT.format(top_k=top_k)
+        usr_p = ZERO_SHOT_USER_PROMPT.format(conversation=conversation[-2000:])
+        raw = self.generate_text(sys_p, usr_p, max_new_tokens=768)
+        data = _extract_json_object(raw)
+        titles = data.get("titles", [])
+        return [str(t).strip() for t in titles if str(t).strip()] if isinstance(titles, list) else []
+
+
+class RuleBasedFallbackBackend:
+    """Zero-GPU deterministic extractor/backend for fast CPU unit tests & local retrieval pilots."""
+
+    _MOVIE_YEAR_RE = re.compile(r"([A-Z][A-Za-z0-9':&\- ]{1,55}\(\d{4}\))")
+    _DECADE_RE = re.compile(r"\b(19\d0|20\d0)s\b")
+    _AFTER_YEAR_RE = re.compile(r"(?:after|since|from|post[- ]?|>=)\s*(19\d{2}|20\d{2})", re.IGNORECASE)
+    _BEFORE_YEAR_RE = re.compile(r"(?:before|pre[- ]?|until|<=)\s*(19\d{2}|20\d{2})", re.IGNORECASE)
+    _BETWEEN_YEAR_RE = re.compile(r"(?:between|from)\s*(19\d{2}|20\d{2})\s*(?:and|to|-)\s*(19\d{2}|20\d{2})", re.IGNORECASE)
+    _RATING_RE = re.compile(r"(?:imdb|rating|rated)\s*(?:above|over|at least|>=|>)\s*(\d(?:\.\d)?)", re.IGNORECASE)
+
+    def __init__(self, kg: KnowledgeGraphEngine) -> None:
+        self.kg = kg
+        self.usage = LLMUsageStats()
+        self._genres = sorted(kg.by_genre.keys(), key=len, reverse=True)
+
+    def profile_conversation(
+        self,
+        conversation: str,
+        available_genres: Sequence[str],
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> ProfileOutput:
+        text = conversation
+        text_low = text.lower()
+
+        # Extract mentioned movies with (YYYY)
+        liked: List[str] = []
+        seen_l: Set[str] = set()
+        for m in self._MOVIE_YEAR_RE.findall(text):
+            cleaned = m.strip()
+            if cleaned not in seen_l and self.kg.resolve_title(cleaned):
+                seen_l.add(cleaned)
+                liked.append(cleaned)
+
+        # Fallback: match capitalized spans against KG titles when no (YYYY) tags exist (INSPIRED)
+        if not liked:
+            for span in re.findall(r"[A-Z][A-Za-z0-9':\-]+(?:\s+[A-Z0-9][A-Za-z0-9':\-]+){0,4}", text):
+                nt = normalize_title(span)
+                if len(nt) >= 4 and nt in self.kg.by_canonical_title and span not in seen_l:
+                    seen_l.add(span)
+                    liked.append(span)
+
+        # Extract genres (distinguishing explicit negations like "no horror", "not scary")
+        pos_genres: List[str] = []
+        neg_genres: List[str] = []
+        for g in self._genres:
+            if len(g) < 3:
+                continue
+            pat_neg = rf"\b(?:no|not|without|hate|dislike|avoid|exclude)\s+(?:any\s+)?{re.escape(g)}\b"
+            pat_pos = rf"\b{re.escape(g)}\b"
+            if re.search(pat_neg, text_low):
+                neg_genres.append(g)
+            elif re.search(pat_pos, text_low):
+                pos_genres.append(g)
+
+        sym: List[SymbolicConstraint] = []
+        if pos_genres:
+            sym.append(SymbolicConstraint(SymbolicField.GENRE, SymbolicOp.IN, tuple(pos_genres[:3]), PriorityTier.SOFT))
+        if neg_genres:
+            sym.append(SymbolicConstraint(SymbolicField.GENRE, SymbolicOp.NOT_IN, tuple(neg_genres), PriorityTier.CORE))
+
+        m_bet = self._BETWEEN_YEAR_RE.search(text)
+        if m_bet:
+            sym.append(
+                SymbolicConstraint(
+                    SymbolicField.YEAR,
+                    SymbolicOp.BETWEEN,
+                    (int(m_bet.group(1)), int(m_bet.group(2))),
+                    PriorityTier.SOFT,
+                )
+            )
+        else:
+            m_aft = self._AFTER_YEAR_RE.search(text)
+            if m_aft:
+                sym.append(SymbolicConstraint(SymbolicField.YEAR, SymbolicOp.GTE, int(m_aft.group(1)), PriorityTier.SOFT))
+            m_bef = self._BEFORE_YEAR_RE.search(text)
+            if m_bef:
+                sym.append(SymbolicConstraint(SymbolicField.YEAR, SymbolicOp.LTE, int(m_bef.group(1)), PriorityTier.SOFT))
+            m_dec = self._DECADE_RE.search(text_low)
+            if m_dec and not m_aft and not m_bef:
+                d = int(m_dec.group(1))
+                sym.append(SymbolicConstraint(SymbolicField.YEAR, SymbolicOp.BETWEEN, (d, d + 9), PriorityTier.SOFT))
+
+        m_rat = self._RATING_RE.search(text)
+        if m_rat:
+            sym.append(SymbolicConstraint(SymbolicField.IMDB_RATING, SymbolicOp.GTE, float(m_rat.group(1)), PriorityTier.SOFT))
+
+        if any(kw in text_low for kw in ("for kids", "for children", "family friendly", "family-friendly", "pg or g")):
+            sym.append(SymbolicConstraint(SymbolicField.MPAA, SymbolicOp.MAX_MPAA, "PG", PriorityTier.CORE))
+
+        # Build concise seeker-focused semantic queries
+        seeker_lines = [
+            ln for ln in text.splitlines()
+            if ln.lower().startswith(("initiator:", "seeker:", "user:"))
+        ]
+        summary = " ".join(seeker_lines[-4:]) if seeker_lines else text[-400:]
+        queries = [summary]
+        if pos_genres:
+            queries.append(f"{' '.join(pos_genres)} movie")
+
+        return ProfileOutput(
+            user_preferences=summary,
+            liked_movies=liked[:5],
+            semantic_queries=queries,
+            constraints=ConstraintSet(symbolic=sym),
+        )
+
+    def rerank_shortlist(
+        self,
+        conversation: str,
+        user_preferences: str,
+        candidates: Sequence[MovieNode],
+        top_k: int = 20,
+        temperature: Optional[float] = None,
+        seed: Optional[int] = None,
+    ) -> List[str]:
+        return [m.movie_id for m in candidates[:top_k]]
+
+    def critic_filter(
+        self,
+        user_preferences: str,
+        constraints: Sequence[str],
+        candidates: Sequence[MovieNode],
+    ) -> Set[str]:
+        return {m.movie_id for m in candidates}
+
+    def llm_relax_constraints(
+        self,
+        constraints: ConstraintSet,
+        semantic_queries: Sequence[str],
+        critic_reasoning: str,
+    ) -> Tuple[List[SymbolicConstraint], List[str]]:
+        # Drop last non-core constraint as simple fallback
+        kept = list(constraints.symbolic)
+        for i in range(len(kept) - 1, -1, -1):
+            if kept[i].priority != PriorityTier.CORE:
+                kept[i] = SymbolicConstraint(kept[i].field, SymbolicOp.DROP, None, kept[i].priority)
+                break
+        return kept, list(semantic_queries)
+
+    def zero_shot_recommend(self, conversation: str, top_k: int = 50) -> List[str]:
+        return []
