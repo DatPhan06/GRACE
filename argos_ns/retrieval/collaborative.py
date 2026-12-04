@@ -19,6 +19,11 @@ import numpy as np
 
 from argos_ns.kg.engine import KnowledgeGraphEngine
 from argos_ns.kg.schema import normalize_title
+from argos_ns.retrieval.neural_cf import (
+    ClosedFormItemCF,
+    DualSpaceSBProjector,
+    _extract_dialog_seed_indices,
+)
 
 _MOVIE_MENTION_YEAR_RE = re.compile(r"([A-Z][A-Za-z0-9':&\- ]{1,60}\(\d{4}\))")
 _TOK_RE = re.compile(r"[a-z0-9]+")
@@ -67,12 +72,20 @@ class CollaborativeRetriever:
         # Conversation-level BM25 + optional Dense BGE Dialogue-kNN index (train-only)
         self._dlg_postings: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
         self._dlg_tgts: List[List[str]] = []
+        self._dlg_snippets: List[str] = []
         self._dlg_lens: List[int] = []
         self._dlg_idf: Dict[str, float] = {}
         self._dlg_avgdl: float = 1.0
         self._dense_model: Any = None
         self._dlg_faiss: Any = None
         self._dlg_emb: Optional[np.ndarray] = None
+
+        # Closed-form EASE^R + Directed-Ridge & Dual-Space Semantic-Behavioral Projector (train-only)
+        self._mids: List[str] = list(kg.movies.keys())
+        self._mid2idx: Dict[str, int] = {m: i for i, m in enumerate(self._mids)}
+        self._item_emb: Optional[np.ndarray] = None
+        self._closed_cf: Optional[ClosedFormItemCF] = None
+        self._sb_proj: Optional[DualSpaceSBProjector] = None
 
     @staticmethod
     def _tokenize_dialog(text: str) -> List[str]:
@@ -85,8 +98,13 @@ class CollaborativeRetriever:
         exclude_tail_n: int = 0,
         dense_model: Any = None,
         cache_dir: Optional[Path | str] = None,
-    ) -> Dict[str, int]:
-        """Build zero-leakage dialogue-kNN, directed & symmetric CF indices strictly from train split.
+        item_embeddings: Optional[np.ndarray] = None,
+        movie_ids: Optional[Sequence[str]] = None,
+        precomputed_dlg_emb: Optional[np.ndarray] = None,
+        fit_neural_cf: bool = True,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        """Build zero-leakage multi-granularity collaborative indices strictly from train split.
 
         When `exclude_tail_n > 0`, leaves out the final `exclude_tail_n` training records
         so held-out dev calibration has 0% overlap with CF training dialogues.
@@ -100,6 +118,11 @@ class CollaborativeRetriever:
         if exclude_tail_n > 0 and len(records) > exclude_tail_n:
             records = records[:-exclude_tail_n]
 
+        if movie_ids is not None:
+            self._mids = list(movie_ids)
+            self._mid2idx = {m: i for i, m in enumerate(self._mids)}
+        self._item_emb = item_embeddings
+
         cooc: Dict[str, Counter[str]] = defaultdict(Counter)
         dir_cooc: Dict[str, Counter[str]] = defaultdict(Counter)
         ctx_freq: Counter[str] = Counter()
@@ -107,15 +130,20 @@ class CollaborativeRetriever:
         total_pairs = 0
         self._num_train_dialogs = 0
 
-        # Reset dialogue-kNN structures
+        # Reset dialogue-kNN & neural-CF structures
         self._dlg_postings = defaultdict(list)
         self._dlg_tgts = []
+        self._dlg_snippets = []
         self._dlg_lens = []
         self._dlg_idf = {}
         self._dense_model = dense_model
         self._dlg_faiss = None
         self._dlg_emb = None
+        self._closed_cf = None
+        self._sb_proj = None
         dlg_texts_for_dense: List[str] = []
+        sb_ctx_seed_lists: List[List[int]] = []
+        sb_tgt_indices: List[int] = []
         dlg_df: Counter[str] = Counter()
 
         known_titles_set = set(self.kg.by_canonical_title.keys())
@@ -130,37 +158,27 @@ class CollaborativeRetriever:
                 target_ids.update(self.kg.resolve_title(str(t))[:1])
 
             full_text = " ".join(dialog_turns)
+            seed_indices = _extract_dialog_seed_indices(
+                self.kg, self._mid2idx, known_titles_set, full_text, rec.get("liked_movies", ())
+            )
 
-            # Index for Dialogue-kNN CF (strictly train dialog -> train target)
+            # Index for Dialogue-kNN CF & Dual-Space SBProjector (strictly train dialog -> train target)
             if target_ids:
+                primary_tid = sorted(target_ids)[0]
                 toks = self._tokenize_dialog(full_text)
-                if toks:
+                if toks and primary_tid in self._mid2idx:
                     d_idx = len(self._dlg_tgts)
                     self._dlg_tgts.append(sorted(target_ids))
+                    self._dlg_snippets.append(" | ".join(dialog_turns[-2:])[-220:])
                     self._dlg_lens.append(len(toks))
                     dlg_texts_for_dense.append(full_text[-512:])
+                    sb_ctx_seed_lists.append(seed_indices)
+                    sb_tgt_indices.append(self._mid2idx[primary_tid])
                     for tok, cnt in Counter(toks).items():
                         self._dlg_postings[tok].append((d_idx, cnt))
                         dlg_df[tok] += 1
 
-            context_ids: Set[str] = set()
-            for match in _MOVIE_MENTION_YEAR_RE.findall(full_text):
-                ids = self.kg.resolve_title(match)
-                if ids:
-                    context_ids.add(ids[0])
-
-            for lm in rec.get("liked_movies", []):
-                ids = self.kg.resolve_title(str(lm))
-                if ids:
-                    context_ids.add(ids[0])
-
-            if not context_ids:
-                for span in re.findall(r"[A-Z][A-Za-z0-9':\-]+(?:\s+[A-Z0-9][A-Za-z0-9':\-]+){0,4}", full_text):
-                    nt = normalize_title(span)
-                    if len(nt) >= 4 and nt in known_titles_set:
-                        ids = self.kg.by_canonical_title[nt]
-                        if ids:
-                            context_ids.add(ids[0])
+            context_ids: Set[str] = {self._mids[si] for si in seed_indices}
 
             # Record directed context -> target transitions (asymmetric recommendation signal)
             if context_ids and target_ids:
@@ -193,8 +211,10 @@ class CollaborativeRetriever:
             w: math.log((n_dlg - f + 0.5) / (f + 0.5) + 1.0) for w, f in dlg_df.items()
         }
 
-        # Optional Dense BGE Dialogue-kNN FAISS Index (GPU fast, cached on disk!)
-        if dense_model is not None and dlg_texts_for_dense:
+        # Optional Dense BGE Dialogue-kNN FAISS Index (GPU fast, cached & reusable across dev_collab!)
+        if precomputed_dlg_emb is not None and precomputed_dlg_emb.shape[0] >= n_dlg:
+            self._dlg_emb = precomputed_dlg_emb[:n_dlg].astype(np.float32, copy=False)
+        elif dense_model is not None and dlg_texts_for_dense:
             cpath = None
             if cache_dir is not None:
                 cdir = Path(cache_dir)
@@ -218,6 +238,8 @@ class CollaborativeRetriever:
                 self._dlg_emb = emb.astype(np.float32, copy=False)
                 if cpath:
                     np.save(cpath, self._dlg_emb)
+
+        if self._dlg_emb is not None:
             try:
                 import faiss
 
@@ -226,6 +248,35 @@ class CollaborativeRetriever:
                 self._dlg_faiss = idx
             except ImportError:
                 self._dlg_faiss = None
+
+        # Fit Closed-Form EASE^R + Directed-Ridge & Dual-Space SBProjector (strictly on train split!)
+        cf_extra_stats: Dict[str, Any] = {}
+        if fit_neural_cf and len(sb_tgt_indices) >= 20:
+            ccf = ClosedFormItemCF()
+            cf_extra_stats["closed_cf"] = ccf.fit(
+                n_items=len(self._mids),
+                ctx_rows=sb_ctx_seed_lists,
+                tgt_indices=sb_tgt_indices,
+                min_freq=2,
+            )
+            self._closed_cf = ccf
+
+            if self._item_emb is not None and self._dlg_emb is not None and len(self._dlg_emb) == len(sb_tgt_indices):
+                sb = DualSpaceSBProjector()
+                cf_extra_stats["sb_proj"] = sb.fit(
+                    kg=self.kg,
+                    movie_ids=self._mids,
+                    item_embeddings=self._item_emb,
+                    dlg_embeddings=self._dlg_emb,
+                    ctx_seed_lists=sb_ctx_seed_lists,
+                    dlg_texts=dlg_texts_for_dense,
+                    tgt_indices=sb_tgt_indices,
+                    cache_dir=cache_dir,
+                    tag_extra=f"excl{exclude_tail_n}",
+                    seed=seed,
+                )
+                if sb.is_fitted:
+                    self._sb_proj = sb
 
         self._train_item_freq = item_freq
         denom_total = max(self._num_train_dialogs, 1)
@@ -259,19 +310,32 @@ class CollaborativeRetriever:
             "indexed_items": len(self._cf_neighbors),
             "directed_sources": len(self._dir_neighbors),
             "cooccurrence_pairs": total_pairs,
+            **cf_extra_stats,
         }
+
+    def _encode_query_dialog(self, dialog_text: str) -> Optional[np.ndarray]:
+        if self._dense_model is None or not dialog_text:
+            return None
+        return self._dense_model.encode(
+            [dialog_text[-512:]],
+            normalize_embeddings=True,
+            show_progress_bar=False,
+            convert_to_numpy=True,
+        ).astype(np.float32)
 
     def _retrieve_dialogue_knn(
         self,
         dialog_text: str,
         exclude_ids: Set[str],
         k_neighbors: int = 120,
-    ) -> Dict[str, float]:
-        """Retrieve item votes from top-k most similar training conversations (BM25 + Dense)."""
+        q_emb: Optional[np.ndarray] = None,
+    ) -> Tuple[Dict[str, float], List[Tuple[str, str]]]:
+        """Retrieve item votes and top-2 in-context train exemplars from similar train conversations."""
         if not dialog_text or not self._dlg_tgts:
-            return {}
+            return {}, []
 
         item_votes: Dict[str, float] = defaultdict(float)
+        exemplar_candidates: List[Tuple[float, int]] = []
 
         # 1. Lexical BM25 dialogue neighbors
         toks = self._tokenize_dialog(dialog_text)
@@ -290,18 +354,14 @@ class CollaborativeRetriever:
                 b_max = max(top_bm25[0][1], 1e-6)
                 for rank, (di, sc) in enumerate(top_bm25, start=1):
                     w_doc = (sc / b_max) / (1.0 + 0.04 * rank)
+                    if rank <= 5:
+                        exemplar_candidates.append((w_doc, di))
                     for tid in self._dlg_tgts[di]:
                         if tid not in exclude_ids:
-                            item_votes[tid] += 0.55 * w_doc
+                            item_votes[tid] += 0.50 * w_doc
 
         # 2. Dense BGE dialogue neighbors (when GPU embedding model was provided)
-        if self._dense_model is not None and self._dlg_emb is not None:
-            q_emb = self._dense_model.encode(
-                [dialog_text[-512:]],
-                normalize_embeddings=True,
-                show_progress_bar=False,
-                convert_to_numpy=True,
-            ).astype(np.float32)
+        if q_emb is not None and self._dlg_emb is not None:
             k = min(k_neighbors, len(self._dlg_tgts))
             if self._dlg_faiss is not None:
                 scores_arr, idxs_arr = self._dlg_faiss.search(q_emb, k)
@@ -315,13 +375,31 @@ class CollaborativeRetriever:
                 if di < 0 or sc <= 0.0:
                     continue
                 w_doc = float(sc) / (1.0 + 0.04 * rank)
+                if rank <= 5:
+                    exemplar_candidates.append((1.2 * w_doc, int(di)))
                 for tid in self._dlg_tgts[int(di)]:
                     if tid not in exclude_ids:
-                        item_votes[tid] += 0.45 * w_doc
+                        item_votes[tid] += 0.50 * w_doc
 
-        return item_votes
+        # Deduplicate top-2 train dialogue exemplars (different recommended movies)
+        exemplar_candidates.sort(key=lambda kv: -kv[0])
+        exemplars: List[Tuple[str, str]] = []
+        seen_t: Set[str] = set()
+        for _, di in exemplar_candidates:
+            tids = self._dlg_tgts[di]
+            if not tids:
+                continue
+            tid = tids[0]
+            if tid in seen_t or tid not in self.kg.movies:
+                continue
+            seen_t.add(tid)
+            exemplars.append((self._dlg_snippets[di], self.kg.movies[tid].display_title))
+            if len(exemplars) >= 2:
+                break
 
-    def retrieve(
+        return item_votes, exemplars
+
+    def retrieve_with_exemplars(
         self,
         seed_movies: Sequence[str],
         top_k: int = 150,
@@ -329,8 +407,9 @@ class CollaborativeRetriever:
         dialog_text: str = "",
         exclude_ids: Sequence[str] = (),
         enable_dialogue_knn: bool = True,
-    ) -> List[Tuple[str, float]]:
-        """Retrieve collaborative candidates fusing Dialogue-kNN + directed CF + KG 2-hop + symmetric CF."""
+        enable_sb_projector: bool = True,
+    ) -> Tuple[List[Tuple[str, float]], List[Tuple[str, str]]]:
+        """Retrieve collaborative candidates + top-2 train dialogue exemplars (zero leakage)."""
         seed_ids: List[str] = []
         seen_seed: Set[str] = set()
         for item in seed_movies:
@@ -347,25 +426,63 @@ class CollaborativeRetriever:
         if exclude_seeds:
             excl.update(seen_seed)
 
-        # Stream 0: Conversation-Level Dialogue-kNN CF (fires even with 0 explicit seed movies!)
-        knn_scores: Dict[str, float] = (
-            self._retrieve_dialogue_knn(dialog_text, exclude_ids=excl)
-            if (enable_dialogue_knn and dialog_text and self._dlg_tgts)
-            else {}
-        )
-        knn_max = max(knn_scores.values(), default=1.0) or 1.0
+        seed_orig = [self._mid2idx[s] for s in seed_ids if s in self._mid2idx]
+        excl_orig = {self._mid2idx[e] for e in excl if e in self._mid2idx}
 
-        # Stream A: Directed Context->Target CF transitions
-        dir_scores: Dict[str, float] = defaultdict(float)
-        if seed_ids:
+        # Encode query dialog once (shared between Dense Dialogue-kNN and Dual-Space SBProjector!)
+        need_q_emb = bool(dialog_text) and (
+            (enable_dialogue_knn and self._dlg_emb is not None)
+            or (enable_sb_projector and self._sb_proj is not None and self._sb_proj.is_fitted)
+        )
+        q_emb = self._encode_query_dialog(dialog_text) if need_q_emb else None
+
+        # Component 1: Dual-Space Semantic-Behavioral Projector (SBProjector)
+        sb_list: List[Tuple[str, float]] = []
+        if enable_sb_projector and self._sb_proj is not None and self._sb_proj.is_fitted and q_emb is not None and self._item_emb is not None:
+            raw_sb = self._sb_proj.score_query(
+                kg=self.kg,
+                item_embeddings=self._item_emb,
+                dlg_emb=q_emb[0],
+                dialog_text=dialog_text,
+                seed_orig_indices=seed_orig,
+                exclude_orig_indices=excl_orig,
+                top_k=top_k,
+            )
+            sb_list = [(self._mids[i], sc) for i, sc in raw_sb]
+
+        # Component 2: Conversation-Level Dialogue-kNN CF + Train Exemplars
+        knn_scores: Dict[str, float] = {}
+        exemplars: List[Tuple[str, str]] = []
+        if enable_dialogue_knn and dialog_text and self._dlg_tgts:
+            knn_scores, exemplars = self._retrieve_dialogue_knn(dialog_text, exclude_ids=excl, q_emb=q_emb)
+        knn_list = sorted(knn_scores.items(), key=lambda kv: -kv[1])[:top_k]
+
+        # Component 3: Closed-Form EASE^R + Directed-Ridge CF (when enabled) OR classic Directed+PPMI CF
+        cf_list: List[Tuple[str, float]] = []
+        if enable_sb_projector and self._closed_cf is not None and seed_orig:
+            raw_ccf = self._closed_cf.score_seeds(seed_orig, excl_orig, top_k=top_k)
+            cf_list = [(self._mids[i], sc) for i, sc in raw_ccf]
+        elif seed_ids:
+            dir_scores: Dict[str, float] = defaultdict(float)
             for sid in seed_ids:
                 for dst, sc in self._dir_neighbors.get(sid, ()):
-                    if dst in excl:
-                        continue
-                    dir_scores[dst] += sc
-        dir_max = max(dir_scores.values(), default=1.0) or 1.0
+                    if dst not in excl:
+                        dir_scores[dst] += sc
+            sym_scores: Dict[str, float] = defaultdict(float)
+            for sid in seed_ids:
+                for dst, sim in self._cf_neighbors.get(sid, ()):
+                    if dst not in excl:
+                        sym_scores[dst] += sim
+            d_max = max(dir_scores.values(), default=1.0) or 1.0
+            s_max = max(sym_scores.values(), default=1.0) or 1.0
+            merged_c: Dict[str, float] = defaultdict(float)
+            for m, sc in dir_scores.items():
+                merged_c[m] += 0.72 * (sc / d_max)
+            for m, sc in sym_scores.items():
+                merged_c[m] += 0.28 * (sc / s_max)
+            cf_list = sorted(merged_c.items(), key=lambda kv: -kv[1])[:top_k]
 
-        # Stream B: 2-hop KG Creator Graph Expansion
+        # Component 4: 2-Hop IDF-Weighted KG Creator Expansion
         kg_list = (
             self.kg.expand_from_seed_movies(seed_ids, top_k=top_k, exclude_seeds=exclude_seeds)
             if seed_ids
@@ -373,39 +490,33 @@ class CollaborativeRetriever:
         )
         if excl:
             kg_list = [(m, s) for m, s in kg_list if m not in excl]
-        kg_max = max((sc for _, sc in kg_list), default=1.0) or 1.0
 
-        # Stream C: Symmetric Dialogue Co-Occurrence CF
-        cf_scores: Dict[str, float] = defaultdict(float)
-        if seed_ids:
-            for sid in seed_ids:
-                for dst, sim in self._cf_neighbors.get(sid, ()):
-                    if dst in excl:
-                        continue
-                    cf_scores[dst] += sim
-        cf_max = max(cf_scores.values(), default=1.0) or 1.0
+        # Fuse active components with sharp rank + normalized probability combination
+        if sb_list:
+            comp_weights = [
+                (sb_list, 0.44),
+                (knn_list, 0.24),
+                (cf_list, 0.22),
+                (kg_list, 0.10),
+            ]
+        else:
+            comp_weights = [
+                (knn_list, 0.46),
+                (cf_list, 0.36),
+                (kg_list, 0.18),
+            ]
 
-        w_knn = self.dialogue_knn_weight if knn_scores else 0.0
-        w_dir = self.directed_weight if dir_scores else 0.0
-        w_kg = self.kg_weight if kg_list else 0.0
-        w_cf = self.cf_weight if cf_scores else 0.0
-        w_tot = w_knn + w_dir + w_kg + w_cf
-        if w_tot <= 1e-9:
-            return []
-        w_knn /= w_tot
-        w_dir /= w_tot
-        w_kg /= w_tot
-        w_cf /= w_tot
+        active_comps = [(lst, w) for lst, w in comp_weights if lst]
+        if not active_comps:
+            return [], exemplars
+        w_sum = sum(w for _, w in active_comps)
 
         combined: Dict[str, float] = defaultdict(float)
-        for mid, sc in knn_scores.items():
-            combined[mid] += w_knn * (sc / knn_max)
-        for mid, sc in dir_scores.items():
-            combined[mid] += w_dir * (sc / dir_max)
-        for mid, sc in kg_list:
-            combined[mid] += w_kg * (sc / kg_max)
-        for mid, sc in cf_scores.items():
-            combined[mid] += w_cf * (sc / cf_max)
+        for lst, w in active_comps:
+            wn = w / w_sum
+            s_max = max((sc for _, sc in lst), default=1.0) or 1.0
+            for rank, (mid, sc) in enumerate(lst, start=1):
+                combined[mid] += wn * (0.45 * (sc / s_max) + 0.55 * (10.0 / (10.0 + rank)))
 
         ranked = sorted(
             combined.items(),
@@ -415,7 +526,29 @@ class CollaborativeRetriever:
                 -self.kg.movies[kv[0]].imdb_votes,
             ),
         )
-        return [(mid, float(sc)) for mid, sc in ranked[:top_k]]
+        return [(mid, float(sc)) for mid, sc in ranked[:top_k]], exemplars
+
+    def retrieve(
+        self,
+        seed_movies: Sequence[str],
+        top_k: int = 150,
+        exclude_seeds: bool = True,
+        dialog_text: str = "",
+        exclude_ids: Sequence[str] = (),
+        enable_dialogue_knn: bool = True,
+        enable_sb_projector: bool = True,
+    ) -> List[Tuple[str, float]]:
+        """Retrieve collaborative candidates fusing all enabled collaborative granularities."""
+        ranked, _ = self.retrieve_with_exemplars(
+            seed_movies=seed_movies,
+            top_k=top_k,
+            exclude_seeds=exclude_seeds,
+            dialog_text=dialog_text,
+            exclude_ids=exclude_ids,
+            enable_dialogue_knn=enable_dialogue_knn,
+            enable_sb_projector=enable_sb_projector,
+        )
+        return ranked
 
     def train_popularity(self, movie_id: str) -> int:
         """Return mention frequency in training split (used for Tail-Recall@K stratification)."""

@@ -34,6 +34,8 @@ class HybridRetrievalOutput:
     weights: Dict[str, float]
     latency_ms: float = 0.0
     trace: List[str] = field(default_factory=list)
+    exemplars: List[Tuple[str, str]] = field(default_factory=list)
+    candidate_signals: Dict[str, str] = field(default_factory=dict)
 
 
 class HybridRetriever:
@@ -158,6 +160,7 @@ class HybridRetriever:
         use_multi_query: bool = True,
         enable_collab: bool = True,
         enable_dialogue_knn: bool = True,
+        enable_sb_projector: bool = True,
         parametric_candidates: Sequence[str] = (),
         enable_parametric: bool = True,
         pool_size: Optional[int] = None,
@@ -177,19 +180,19 @@ class HybridRetriever:
         active_sym = constraints.active_symbolic()
         con_list, con_exact_cnt = self._retrieve_structured_kg(active_sym, top_k=n_stream)
 
-        # 3. Collaborative stream (Dialogue-kNN + Directed CF + KG 2-hop + symmetric PPMI)
-        col_list = (
-            self.collaborative.retrieve(
+        # 3. Collaborative stream (SBProjector + Dialogue-kNN + EASE^R/DirRidge + KG 2-hop)
+        if enable_collab and (liked_movies or ((enable_dialogue_knn or enable_sb_projector) and dialog_text)):
+            col_list, exemplars = self.collaborative.retrieve_with_exemplars(
                 liked_movies,
                 top_k=n_stream,
                 exclude_seeds=True,
                 dialog_text=dialog_text,
                 exclude_ids=list(par_excl),
                 enable_dialogue_knn=enable_dialogue_knn,
+                enable_sb_projector=enable_sb_projector,
             )
-            if enable_collab and (liked_movies or (enable_dialogue_knn and dialog_text))
-            else []
-        )
+        else:
+            col_list, exemplars = [], []
 
         # 4. KG-Grounded Parametric World-Knowledge stream (zero extra LLM calls, 0% OOC, unseen only)
         par_list = (
@@ -259,6 +262,22 @@ class HybridRetriever:
             )
         ]
 
+        # Build compact per-candidate provenance tags for Signal-Aware Stage-2 Reranking
+        stream_rank_maps = {
+            s: {mid: r for r, (mid, _) in enumerate(stream_lists[s], start=1)}
+            for s in STREAMS
+        }
+        cand_signals: Dict[str, str] = {}
+        label_map = (("col", "CF"), ("par", "Par"), ("sem", "Sem"), ("con", "KG"))
+        for mid in ranked_ids:
+            tags = []
+            for sk, lbl in label_map:
+                rk_v = stream_rank_maps[sk].get(mid)
+                if rk_v is not None and rk_v <= 40:
+                    tags.append(f"{lbl}#{rk_v}")
+            if tags:
+                cand_signals[mid] = ",".join(tags)
+
         return HybridRetrievalOutput(
             fused_ids=ranked_ids,
             fused_scores={mid: float(wrrf_scores[mid]) for mid in ranked_ids},
@@ -267,4 +286,6 @@ class HybridRetriever:
             weights=weights,
             latency_ms=elapsed_ms,
             trace=trace,
+            exemplars=exemplars,
+            candidate_signals=cand_signals,
         )

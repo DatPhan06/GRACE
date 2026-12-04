@@ -579,6 +579,10 @@ def main() -> None:
             train_path,
             dense_model=sem._st_model,
             cache_dir=cache_dir,
+            item_embeddings=sem._embeddings,
+            movie_ids=sem.movie_ids,
+            fit_neural_cf=True,
+            seed=args.seed,
         )
         print(f"Train-split CF stats (zero test leakage): {cf_stats}")
 
@@ -595,6 +599,11 @@ def main() -> None:
                 exclude_tail_n=dev_holdout,
                 dense_model=sem._st_model,
                 cache_dir=cache_dir,
+                item_embeddings=sem._embeddings,
+                movie_ids=sem.movie_ids,
+                precomputed_dlg_emb=collab._dlg_emb,
+                fit_neural_cf=True,
+                seed=args.seed,
             )
             dev_retriever = HybridRetriever(kg=kg, semantic=sem, collaborative=dev_collab, router=router)
             dev_ex = _build_dev_examples_for_qpp(

@@ -37,19 +37,20 @@ PROFILER_USER_PROMPT = """Conversation history:
 
 Extract the structured JSON profile now."""
 
-RERANKER_SYSTEM_PROMPT = """You are an expert Movie Recommendation Reranker.
-Given the conversation context, summarized user preferences, and a numbered list of verified candidate movies from the catalog, select and rank the top {top_k} movies that best match the user's immediate request.
+RERANKER_SYSTEM_PROMPT = """You are an expert Signal-Aware Movie Recommendation Reranker.
+Given the conversation context, summarized user preferences, optional similar past conversation exemplars, and a numbered list of KG-verified candidate movies (some annotated with multi-stream retrieval Evidence such as CF#rank=collaborative/behavioral rank, Par#rank=world-knowledge rank, Sem#rank=semantic plot rank, KG#rank=constraint rank), select and rank the top {top_k} movies that best match the user's immediate request.
 
 Rules:
 1. Rank ONLY from the provided candidate movie IDs. Never invent new movies.
-2. Prioritize UNSEEN candidates that best match the user's immediate request (especially cues around @SUGGESTED_MOVIE or the last user turn), mood, tone, franchises/sequels, and taste similarity to movies they liked. Do NOT rank movies the user already watched or mentioned unless none other fit.
-3. Return ONLY a valid JSON object: {"ranked_ids": ["id1", "id2", ...]} containing up to {top_k} unique candidate IDs ordered best-first."""
+2. Combine direct dialogue understanding (especially cues around @SUGGESTED_MOVIE / [SUGGESTED_MOVIE], mood, franchises/sequels, and explicit constraints) WITH strong multi-stream consensus (candidates strongly backed by CF#1-15 and/or Par#1-15 deserve strong priority unless they contradict the conversation).
+3. Prioritize UNSEEN movies rather than repeating titles the user already watched, unless the last turn explicitly asks about a movie just mentioned.
+4. Return ONLY a valid JSON object: {"ranked_ids": ["id1", "id2", ...]} containing up to {top_k} unique candidate IDs ordered best-first."""
 
 RERANKER_USER_PROMPT = """Conversation:
 {conversation}
 
 User Preferences:
-{user_preferences}
+{user_preferences}{exemplars_block}
 
 Verified Candidates:
 {candidates_str}

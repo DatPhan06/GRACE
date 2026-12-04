@@ -46,7 +46,9 @@ class PipelineConfig:
     use_multi_query: bool = True
     enable_collab: bool = True
     enable_dialogue_knn: bool = True        # Conversation-level train-only Dialogue-kNN CF
+    enable_sb_projector: bool = True        # Dual-space Semantic-Behavioral Projector + Closed-Form EASE^R
     enable_parametric: bool = True          # KG-grounded parametric world-knowledge stream
+    enable_signal_rerank: bool = True       # Provenance evidence badges + in-context train exemplars
     verifier_mode: str = "neuro_symbolic"   # none | pure_llm | symbolic_only | neuro_symbolic
     relaxation_mode: str = "exact_bnb"      # none | pure_llm | static_macs | exact_bnb
     reranker_mode: str = "decoupled"        # none | stage1_only | llm_only | decoupled
@@ -63,7 +65,9 @@ class PipelineConfig:
             "use_multi_query": self.use_multi_query,
             "enable_collab": self.enable_collab,
             "enable_dialogue_knn": self.enable_dialogue_knn,
+            "enable_sb_projector": self.enable_sb_projector,
             "enable_parametric": self.enable_parametric,
+            "enable_signal_rerank": self.enable_signal_rerank,
             "verifier_mode": self.verifier_mode,
             "relaxation_mode": self.relaxation_mode,
             "reranker_mode": self.reranker_mode,
@@ -83,7 +87,9 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         use_multi_query=True,
         enable_collab=True,
         enable_dialogue_knn=True,
+        enable_sb_projector=True,
         enable_parametric=True,
+        enable_signal_rerank=True,
         verifier_mode="neuro_symbolic",
         relaxation_mode="exact_bnb",
         reranker_mode="decoupled",
@@ -94,7 +100,9 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         use_multi_query=True,
         enable_collab=True,
         enable_dialogue_knn=True,
+        enable_sb_projector=True,
         enable_parametric=True,
+        enable_signal_rerank=True,
         verifier_mode="neuro_symbolic",
         relaxation_mode="exact_bnb",
         reranker_mode="decoupled",
@@ -105,7 +113,9 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         use_multi_query=False,
         enable_collab=True,
         enable_dialogue_knn=False,
+        enable_sb_projector=False,
         enable_parametric=False,
+        enable_signal_rerank=False,
         verifier_mode="none",
         relaxation_mode="none",
         reranker_mode="llm_only",
@@ -116,7 +126,9 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         use_multi_query=False,
         enable_collab=True,
         enable_dialogue_knn=False,
+        enable_sb_projector=False,
         enable_parametric=False,
+        enable_signal_rerank=False,
         verifier_mode="none",
         relaxation_mode="none",
         reranker_mode="llm_only",
@@ -128,7 +140,9 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         use_multi_query=True,
         enable_collab=True,
         enable_dialogue_knn=False,
+        enable_sb_projector=False,
         enable_parametric=False,
+        enable_signal_rerank=False,
         verifier_mode="pure_llm",
         relaxation_mode="pure_llm",
         reranker_mode="decoupled",
@@ -139,12 +153,22 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
         use_multi_query=False,
         enable_collab=True,
         enable_dialogue_knn=False,
+        enable_sb_projector=False,
         enable_parametric=False,
+        enable_signal_rerank=False,
         verifier_mode="symbolic_only",
         relaxation_mode="static_macs",
         reranker_mode="decoupled",
     ),
     # Leave-one-out Ablations
+    "ablation_no_sb_projector": PipelineConfig(
+        name="ablation_no_sb_projector",
+        enable_sb_projector=False,
+    ),
+    "ablation_no_signal_rerank": PipelineConfig(
+        name="ablation_no_signal_rerank",
+        enable_signal_rerank=False,
+    ),
     "ablation_no_dialogue_knn": PipelineConfig(
         name="ablation_no_dialogue_knn",
         enable_dialogue_knn=False,
@@ -406,6 +430,7 @@ class ARGOSNSPipeline:
             use_multi_query=self.config.use_multi_query,
             enable_collab=self.config.enable_collab,
             enable_dialogue_knn=self.config.enable_dialogue_knn,
+            enable_sb_projector=self.config.enable_sb_projector,
             parametric_candidates=profile.parametric_candidates,
             enable_parametric=self.config.enable_parametric,
             pool_size=self.config.pool_size,
@@ -587,7 +612,14 @@ class ARGOSNSPipeline:
             self.reranker.use_cross_encoder = prev_ce
             self.reranker.use_llm_stage2 = prev_s2
         else:
-            rr_out = self.reranker.rerank(profile.user_preferences, verified_ids, conversation, top_k=k_out)
+            rr_out = self.reranker.rerank(
+                profile.user_preferences,
+                verified_ids,
+                conversation,
+                top_k=k_out,
+                candidate_signals=(ret_out.candidate_signals if self.config.enable_signal_rerank else None),
+                exemplars=(ret_out.exemplars if self.config.enable_signal_rerank else ()),
+            )
             final_ids = rr_out.ranked_ids
         stage_ms["reranking"] = (time.perf_counter() - t_rr) * 1000.0
 
@@ -711,6 +743,7 @@ class ARGOSNSPipeline:
                 use_multi_query=self.config.use_multi_query,
                 enable_collab=self.config.enable_collab,
                 enable_dialogue_knn=self.config.enable_dialogue_knn,
+                enable_sb_projector=self.config.enable_sb_projector,
                 parametric_candidates=prof.parametric_candidates,
                 enable_parametric=self.config.enable_parametric,
                 pool_size=self.config.pool_size,
@@ -934,9 +967,11 @@ class ARGOSNSPipeline:
                     final_ids_list[i] = kept[:k_out]
                 else:
                     shortlist_nodes = [self.kg.movies[mid] for mid in kept[: self.reranker.stage2_window]]
-                    req_k = min(len(shortlist_nodes), max(k_out, self.reranker.stage2_output_k))
+                    req_k = min(len(shortlist_nodes), min(k_out, self.reranker.stage2_output_k))
+                    c_sig = ret_outs[i].candidate_signals if self.config.enable_signal_rerank else None
+                    exem = ret_outs[i].exemplars if self.config.enable_signal_rerank else ()
                     s2_idx.append(i)
-                    s2_payloads.append((str(items[i]["conversation"]), prof.user_preferences, shortlist_nodes, req_k))
+                    s2_payloads.append((str(items[i]["conversation"]), prof.user_preferences, shortlist_nodes, req_k, c_sig, exem))
 
         s2_ms_list: List[float] = [0.0] * n
         if s2_payloads:

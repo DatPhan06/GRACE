@@ -32,9 +32,9 @@ class DecoupledReranker:
         kg: KnowledgeGraphEngine,
         cross_encoder_model: Optional[str] = "BAAI/bge-reranker-v2-m3",
         llm_backend: Optional[object] = None,
-        stage1_cap: int = 150,
-        stage2_window: int = 100,
-        stage2_output_k: int = 50,
+        stage1_cap: int = 120,
+        stage2_window: int = 60,
+        stage2_output_k: int = 30,
         batch_size: int = 256,
         device: Optional[str] = None,
         use_cross_encoder: bool = True,
@@ -109,7 +109,7 @@ class DecoupledReranker:
             ce_rank = {mid: r for r, mid in enumerate(ce_ids, start=1)}
             stage1_ids = sorted(
                 valid_ids,
-                key=lambda mid: -(0.55 / (15.0 + ret_rank[mid]) + 0.45 / (15.0 + ce_rank[mid])),
+                key=lambda mid: -(0.72 / (12.0 + ret_rank[mid]) + 0.28 / (12.0 + ce_rank[mid])),
             )
         else:
             stage1_ids = ce_ids
@@ -223,7 +223,7 @@ class DecoupledReranker:
             s2_rank = {mid: r for r, mid in enumerate(clean_llm, start=1)}
             final_head = sorted(
                 shortlist_ids,
-                key=lambda mid: -(0.35 / (15.0 + s1_rank[mid]) + 0.65 / (10.0 + s2_rank[mid])),
+                key=lambda mid: -(0.42 / (12.0 + s1_rank[mid]) + 0.58 / (10.0 + s2_rank[mid])),
             )
         else:
             final_head = clean_llm
@@ -235,6 +235,8 @@ class DecoupledReranker:
         candidate_ids: Sequence[str],
         conversation: str = "",
         top_k: int = 50,
+        candidate_signals: Optional[Dict[str, str]] = None,
+        exemplars: Sequence[Tuple[str, str]] = (),
     ) -> RerankOutput:
         """Two-stage reranking that strictly preserves full `top_k` depth (e.g., 50)."""
         stage1_kept, stage1_scores, stage1_ms = self.rerank_stage1(query, candidate_ids, top_k=top_k)
@@ -252,12 +254,14 @@ class DecoupledReranker:
             )
 
         shortlist_nodes = [self.kg.movies[mid] for mid in stage1_kept[: self.stage2_window]]
-        req_k = min(len(shortlist_nodes), max(top_k, self.stage2_output_k))
+        req_k = min(len(shortlist_nodes), min(top_k, self.stage2_output_k))
         llm_order = self.llm_backend.rerank_shortlist(  # type: ignore[attr-defined]
             conversation=conversation,
             user_preferences=query,
             candidates=shortlist_nodes,
             top_k=req_k,
+            candidate_signals=candidate_signals,
+            exemplars=exemplars,
         )
         final_ids = self.finalize_stage2(stage1_kept, llm_order, top_k=top_k)
         stage2_ms = (time.perf_counter() - t1) * 1000.0
