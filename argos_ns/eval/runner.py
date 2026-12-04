@@ -466,6 +466,7 @@ def main() -> None:
     parser.add_argument("--llm-model", type=str, default="Qwen/Qwen2.5-14B-Instruct")
     parser.add_argument("--quantization", type=str, default=None)
     parser.add_argument("--load-in-4bit", action="store_true")
+    parser.add_argument("--gpu-mem-util", type=float, default=0.72, help="vLLM GPU memory utilization")
     parser.add_argument("--semantic-backend", type=str, default="tfidf", choices=["bge", "tfidf"])
     parser.add_argument("--embedding-model", type=str, default="BAAI/bge-large-en-v1.5")
     parser.add_argument("--cross-encoder", type=str, default="BAAI/bge-reranker-v2-m3")
@@ -505,6 +506,7 @@ def main() -> None:
             engine=args.llm_engine,
             temperature=0.0,
             seed=args.seed,
+            gpu_memory_utilization=args.gpu_mem_util,
             quantization=args.quantization,
             load_in_4bit=args.load_in_4bit,
         )
@@ -560,6 +562,55 @@ def main() -> None:
         summary_rows: List[Tuple[str, Dict[str, Any]]] = []
 
         for cfg_name in args.configs:
+            if cfg_name == "zero_shot_llm":
+                rdir = out_root / ds / cfg_name
+                rdir.mkdir(parents=True, exist_ok=True)
+                jp = rdir / "predictions.jsonl"
+                catalog_title_keys = {strip_leading_article(m.canonical_title) for m in kg.movies.values()}
+                freqs = sorted(collab.train_popularity(mid) for mid in kg.movies.keys())
+                tail_cutoff = freqs[int(0.80 * len(freqs))] if freqs else 0
+                zs_rows = []
+                with open(jp, "w", encoding="utf-8") as zf:
+                    for orig_idx, rec in tqdm(sampled, desc=f"{ds}:zero_shot_llm", leave=False):
+                        ctx = "\n".join(rec.get("dialog", []))
+                        raw_t = rec.get("target", "")
+                        targets = [raw_t] if isinstance(raw_t, str) else list(raw_t)
+                        ctx_low = ctx.lower()
+                        target_in_ctx = any((re.sub(r"\s*\(\d{4}\)", "", str(t)).strip().lower() in ctx_low) for t in targets if str(t).strip())
+                        target_ids = [tid for t in targets for tid in kg.resolve_title(str(t))[:1]]
+                        is_tail = bool(target_ids and all(collab.train_popularity(tid) <= tail_cutoff for tid in target_ids))
+                        u0 = (llm_backend.usage.calls, llm_backend.usage.prompt_tokens, llm_backend.usage.completion_tokens, llm_backend.usage.total_latency_ms)
+                        titles = llm_backend.zero_shot_recommend(ctx, top_k=50)
+                        lat_ms = llm_backend.usage.total_latency_ms - u0[3]
+                        metrics = compute_ranking_metrics_for_item(titles, targets, ks=(1, 5, 10, 50), catalog_title_keys=catalog_title_keys)
+                        row = {
+                            "id": str(orig_idx),
+                            "targets": targets,
+                            "target_in_context": target_in_ctx,
+                            "is_tail_target": is_tail,
+                            "ranked_titles": titles[:10],
+                            "relaxation_triggered": False,
+                            "total_latency_ms": round(lat_ms, 2),
+                            "llm_usage": {
+                                "llm_calls": llm_backend.usage.calls - u0[0],
+                                "total_tokens": (llm_backend.usage.prompt_tokens - u0[1]) + (llm_backend.usage.completion_tokens - u0[2]),
+                            },
+                            "metrics": metrics,
+                        }
+                        zf.write(json.dumps(row, ensure_ascii=False) + "\n")
+                        zs_rows.append(row)
+                summ = aggregate_ranking_records(zs_rows)
+                with open(rdir / "summary.json", "w", encoding="utf-8") as sf:
+                    json.dump(summ, sf, indent=2)
+                run_paths[cfg_name] = jp
+                summary_rows.append((cfg_name, summ))
+                print(
+                    f"  [{cfg_name:22s}] R@1={summ['recall@1']:.4f} R@5={summ['recall@5']:.4f} "
+                    f"R@10={summ['recall@10']:.4f} R@50={summ['recall@50']:.4f} "
+                    f"NDCG@10={summ['ndcg@10']:.4f} MRR@10={summ['mrr@10']:.4f} "
+                    f"OOC={summ['ooc_rate']:.4f} Lat={summ['latency_mean_ms']:.1f}ms"
+                )
+                continue
             cfg = PRESET_CONFIGS[cfg_name]
             rdir = out_root / ds / cfg_name
             jp, summ = run_standard_crs_eval(
@@ -648,6 +699,8 @@ def main() -> None:
             hc_rows: List[Tuple[str, Dict[str, Any]]] = []
             hc_prof_cache: Dict[str, ProfileOutput] = {}
             for cfg_name in args.configs:
+                if cfg_name not in PRESET_CONFIGS:
+                    continue
                 cfg = PRESET_CONFIGS[cfg_name]
                 jp, summ = run_hardconst_eval(
                     kg=kg,
@@ -702,6 +755,8 @@ def main() -> None:
 
         if "multiturn" in suites_to_run:
             for cfg_name in args.configs:
+                if cfg_name not in PRESET_CONFIGS:
+                    continue
                 cfg = PRESET_CONFIGS[cfg_name]
                 _, summ = run_multiturn_eval(
                     kg=kg,
