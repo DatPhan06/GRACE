@@ -415,9 +415,9 @@ class ARGOSNSPipeline:
         for r, mid in enumerate(verified_ids[: max(k_out * 3, 150)], start=1):
             if allowed_hard_set is not None and mid not in allowed_hard_set:
                 continue
-            scores[mid] = scores.get(mid, 0.0) + 0.55 / (12.0 + r)
+            scores[mid] = scores.get(mid, 0.0) + 0.62 / (12.0 + r)
         for r, mid in enumerate(par_plus_ids, start=1):
-            scores[mid] = scores.get(mid, 0.0) + 0.45 / (10.0 + r)
+            scores[mid] = scores.get(mid, 0.0) + 0.38 / (10.0 + r)
 
         for mid in list(scores.keys()):
             if mid in seen_ids:
@@ -675,12 +675,16 @@ class ARGOSNSPipeline:
         if self.config.reranker_mode == "none" or not verified_ids:
             final_ids = verified_ids[:k_out]
         elif self.config.reranker_mode == "generative_refine":
+            # Stage 6a: Fast BF16 Cross-Encoder semantic-contextual scoring (strictly preserves full depth)
+            s1_kept, _, _ = self.reranker.rerank_stage1(profile.user_preferences, verified_ids, top_k=max(k_out, 120))
+            if not s1_kept:
+                s1_kept = list(verified_ids)
             is_infeas = relax_result is not None and relax_result.status == "infeasible_core"
-            if is_infeas or not self.reranker.use_llm_stage2 or len(verified_ids) <= 1:
-                final_ids = verified_ids[:k_out]
+            if is_infeas or not self.reranker.use_llm_stage2 or len(s1_kept) <= 1:
+                final_ids = s1_kept[:k_out]
             else:
                 hint_titles = (
-                    [self.kg.movies[m].display_title for m in verified_ids[:15] if m in self.kg.movies]
+                    [self.kg.movies[m].display_title for m in s1_kept[:15] if m in self.kg.movies]
                     if self.config.enable_signal_rerank
                     else []
                 )
@@ -698,7 +702,7 @@ class ARGOSNSPipeline:
                     gen_k=(50 if k_out > 15 else 15),
                 )
                 final_ids = self._fuse_generative_refine(
-                    verified_ids=verified_ids,
+                    verified_ids=s1_kept,
                     raw_par_plus_titles=par_plus_titles,
                     excl_ids=excl_ids,
                     seen_ids=seen_ids,
@@ -1092,6 +1096,14 @@ class ARGOSNSPipeline:
             for i in range(n):
                 final_ids_list[i] = verified_ids_list[i][: k_outs[i]]
         elif self.config.reranker_mode == "generative_refine":
+            # Stage 6a: Flat-batched BF16 Cross-Encoder scoring across batch in ONE GPU call
+            s1_queries = [profiles[i].user_preferences for i in range(n)]  # type: ignore[union-attr]
+            s1_ks = [max(k_outs[i], 120) for i in range(n)]
+            stage1_kept_list, _, s1_ms_list = self.reranker.rerank_stage1_batch(
+                queries=s1_queries,
+                candidate_lists=verified_ids_list,
+                top_ks=s1_ks,
+            )
             allowed_hard_list = [
                 self._compute_allowed_hard_set(ver_reports[i], relax_results[i], active_cs_list[i], excl_ids_list[i])
                 for i in range(n)
@@ -1099,14 +1111,15 @@ class ARGOSNSPipeline:
             gr_idx: List[int] = []
             gr_payloads: List[Tuple[Any, ...]] = []
             for i in range(n):
-                v_ids = verified_ids_list[i]
+                s1_ids = stage1_kept_list[i] or verified_ids_list[i]
+                stage1_kept_list[i] = s1_ids
                 rr_i = relax_results[i]
                 is_infeas = rr_i is not None and rr_i.status == "infeasible_core"
-                if is_infeas or not self.reranker.use_llm_stage2 or len(v_ids) <= 1:
-                    final_ids_list[i] = v_ids[: k_outs[i]]
+                if is_infeas or not self.reranker.use_llm_stage2 or len(s1_ids) <= 1:
+                    final_ids_list[i] = s1_ids[: k_outs[i]]
                 else:
                     hint_titles = (
-                        [self.kg.movies[m].display_title for m in v_ids[:15] if m in self.kg.movies]
+                        [self.kg.movies[m].display_title for m in s1_ids[:15] if m in self.kg.movies]
                         if self.config.enable_signal_rerank
                         else []
                     )
@@ -1125,7 +1138,7 @@ class ARGOSNSPipeline:
                 for idx, raw_titles, u in zip(gr_idx, titles_batch, gr_usages):
                     _acc_usage(per_usage[idx], u)
                     final_ids_list[idx] = self._fuse_generative_refine(
-                        verified_ids=verified_ids_list[idx],
+                        verified_ids=stage1_kept_list[idx],
                         raw_par_plus_titles=raw_titles,
                         excl_ids=excl_ids_list[idx],
                         seen_ids=seen_ids_list[idx],

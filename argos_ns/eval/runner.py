@@ -152,6 +152,53 @@ def _build_dev_examples_for_qpp(
     return dev_examples
 
 
+def _profile_to_dict(p: ProfileOutput) -> Dict[str, Any]:
+    return {
+        "user_preferences": p.user_preferences,
+        "liked_movies": list(p.liked_movies),
+        "disliked_movies": list(p.disliked_movies),
+        "semantic_queries": list(p.semantic_queries),
+        "constraints": p.constraints.to_dict(),
+        "llm_weights": dict(p.llm_weights),
+        "parametric_candidates": list(p.parametric_candidates),
+    }
+
+
+def _profile_from_dict(d: Dict[str, Any]) -> ProfileOutput:
+    from argos_ns.constraints.models import SemanticConstraint
+
+    raw_c = d.get("constraints", {})
+    sym = [SymbolicConstraint.from_dict(c) for c in raw_c.get("symbolic", [])]
+    sem = [SemanticConstraint.from_dict(c) for c in raw_c.get("semantic", [])]
+    return ProfileOutput(
+        user_preferences=str(d.get("user_preferences", "")),
+        liked_movies=list(d.get("liked_movies", [])),
+        disliked_movies=list(d.get("disliked_movies", [])),
+        semantic_queries=list(d.get("semantic_queries", [])),
+        constraints=ConstraintSet(symbolic=sym, semantic=sem),
+        llm_weights=dict(d.get("llm_weights", {"w_sem": 0.40, "w_con": 0.30, "w_col": 0.30})),
+        parametric_candidates=list(d.get("parametric_candidates", [])),
+    )
+
+
+def _load_profile_cache(path: Path) -> Dict[str, ProfileOutput]:
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return {str(k): _profile_from_dict(v) for k, v in raw.items()}
+    except Exception:
+        return {}
+
+
+def _save_profile_cache(path: Path, cache: Dict[Any, ProfileOutput]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {str(k): _profile_to_dict(v) for k, v in cache.items()}
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
 def _load_existing_ids(jsonl_path: Path) -> Set[str]:
     if not jsonl_path.exists():
         return set()
@@ -626,8 +673,14 @@ def main() -> None:
             use_llm_stage2=(args.llm_engine != "rule"),
         )
 
-        # Share identical profiler cache across configs for strictly controlled paired comparison
-        profile_cache: Dict[int, ProfileOutput] = {}
+        # Share & persist identical profiler cache keyed by model+prompt_hash+seed across configs/resumes
+        model_slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(base_meta["llm_model"]))
+        pcache_path = cache_dir / f"profiles_{ds}_{model_slug}_{base_meta['prompt_hash']}_s{args.seed}.json"
+        profile_cache: Dict[int, ProfileOutput] = {
+            int(k): v for k, v in _load_profile_cache(pcache_path).items() if k.isdigit()
+        }
+        if profile_cache:
+            print(f"Loaded {len(profile_cache)} cached Stage-1 profiles from {pcache_path.name}")
         run_paths: Dict[str, Path] = {}
         summary_rows: List[Tuple[str, Dict[str, Any]]] = []
 
@@ -636,6 +689,18 @@ def main() -> None:
                 rdir = out_root / ds / cfg_name
                 rdir.mkdir(parents=True, exist_ok=True)
                 jp = rdir / "predictions.jsonl"
+                sp = rdir / "summary.json"
+                if (not args.no_resume) and sp.exists() and jp.exists():
+                    summ = json.loads(sp.read_text(encoding="utf-8"))
+                    if int(summ.get("count", 0)) >= len(sampled):
+                        run_paths[cfg_name] = jp
+                        summary_rows.append((cfg_name, summ))
+                        print(
+                            f"  [{cfg_name:22s}] (RESUMED) R@1={summ['recall@1']:.4f} R@5={summ['recall@5']:.4f} "
+                            f"R@10={summ['recall@10']:.4f} R@50={summ['recall@50']:.4f} "
+                            f"NDCG@10={summ['ndcg@10']:.4f} MRR@10={summ['mrr@10']:.4f} OOC={summ['ooc_rate']:.4f}"
+                        )
+                        continue
                 catalog_title_keys = {strip_leading_article(m.canonical_title) for m in kg.movies.values()}
                 freqs = sorted(collab.train_popularity(mid) for mid in kg.movies.keys())
                 tail_cutoff = freqs[int(0.80 * len(freqs))] if freqs else 0
@@ -696,6 +761,8 @@ def main() -> None:
                 resume=not args.no_resume,
                 batch_size=args.batch_size,
             )
+            if profile_cache:
+                _save_profile_cache(pcache_path, profile_cache)
             run_paths[cfg_name] = jp
             summary_rows.append((cfg_name, summ))
             print(
@@ -774,7 +841,9 @@ def main() -> None:
         if "hardconst" in suites_to_run:
             hc_paths: Dict[str, Path] = {}
             hc_rows: List[Tuple[str, Dict[str, Any]]] = []
-            hc_prof_cache: Dict[str, ProfileOutput] = {}
+            model_slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(base_meta["llm_model"]))
+            hc_pcache_path = cache_dir / f"profiles_hc_{args.hardconst_n}_{model_slug}_{base_meta['prompt_hash']}_s{args.seed}.json"
+            hc_prof_cache: Dict[str, ProfileOutput] = _load_profile_cache(hc_pcache_path)
             for cfg_name in hc_configs:
                 cfg = PRESET_CONFIGS[cfg_name]
                 jp, summ = run_hardconst_eval(
@@ -790,6 +859,8 @@ def main() -> None:
                     profile_cache=hc_prof_cache,
                     batch_size=args.batch_size,
                 )
+                if hc_prof_cache:
+                    _save_profile_cache(hc_pcache_path, hc_prof_cache)
                 hc_paths[cfg_name] = jp
                 hc_rows.append((cfg_name, summ))
                 rc_s = f"{summ['overconstrained_mean_relax_cost']:.4f}" if summ["overconstrained_mean_relax_cost"] is not None else "   N/A"
@@ -866,7 +937,9 @@ def main() -> None:
                 target_counts=e2e_counts,
                 num_multiturn=0,
             )
-            e2e_prof_cache: Dict[str, ProfileOutput] = {}
+            model_slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(base_meta["llm_model"]))
+            e2e_pcache_path = cache_dir / f"profiles_hce2e_{args.hardconst_e2e_n}_{model_slug}_{base_meta['prompt_hash']}_s{args.seed}.json"
+            e2e_prof_cache: Dict[str, ProfileOutput] = _load_profile_cache(e2e_pcache_path)
             e2e_paths: Dict[str, Path] = {}
             e2e_rows: List[Tuple[str, Dict[str, Any]]] = []
             for cfg_name in hc_configs:
@@ -884,6 +957,8 @@ def main() -> None:
                     profile_cache=e2e_prof_cache,
                     batch_size=args.batch_size,
                 )
+                if e2e_prof_cache:
+                    _save_profile_cache(e2e_pcache_path, e2e_prof_cache)
                 e2e_paths[cfg_name] = jp
                 e2e_rows.append((cfg_name, summ))
                 rc_s = f"{summ['overconstrained_mean_relax_cost']:.4f}" if summ["overconstrained_mean_relax_cost"] is not None else "   N/A"
