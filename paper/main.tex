@@ -1,0 +1,792 @@
+\documentclass[preprint,3p,twocolumn]{elsarticle}
+
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{url}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+\journal{Knowledge-Based Systems}
+
+\newtheorem{definition}{Definition}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{corollary}{Corollary}
+\newtheorem{remark}{Remark}
+
+\newcommand{\argos}{\textnormal{\textsc{ARGOS-NS}}}
+\newcommand{\hardconst}{\textnormal{\textsc{CRS-HardConst}}}
+\newcommand{\mvsb}{\textnormal{\textsc{MV-SBNet}}}
+\newcommand{\parplus}{\textnormal{\textsc{Par+}}}
+\newcommand{\KG}{\mathcal{G}}
+\newcommand{\Match}[1]{M_{\KG}(#1)}
+
+\begin{document}
+
+\begin{frontmatter}
+
+\title{ARGOS-NS: Tier-Gated Neuro-Symbolic Verification and Exact Minimum-Cost Knowledge Graph Relaxation for Reliable Conversational Recommendation}
+
+\author[anon]{Anonymous Author(s)}
+\affiliation[anon]{organization={Submitted for Double-Blind Peer Review}}
+
+\begin{abstract}
+Large language model (LLM) conversational recommender systems (CRS) exhibit strong open-domain fluency yet suffer from three critical reliability failures over structured item catalogs: (i) silent violations of explicit hard constraints (exclusions, age-rating ceilings, multi-hop creator queries) and out-of-catalog hallucinations; (ii) zero-result breakdowns or excessive over-relaxation when user preferences conflict; and (iii) rank degradation when uncalibrated LLM agents self-assign retrieval fusion weights or indiscriminately hard-filter casual open-ended dialogues. We present \argos{}, an \emph{LLM-training-free} (frozen open-weight LLMs paired with lightweight train-split behavioral retrievers fitted in $<15$\,s) neuro-symbolic CRS framework operating over an in-memory typed knowledge graph (KG). \argos{} integrates four coupled mechanisms: (1) leakage-free four-stream hybrid retrieval combining multi-query dense semantics, structured KG satisfaction, multi-granularity train-only collaborative filtering (3-seed Multi-View Semantic-Behavioral Projector, closed-form $\mathrm{EASE}^R$+Directed Ridge, hybrid Dialogue-$k$NN, and 2-hop KG creators), and KG-grounded parametric candidates; (2) a scale-invariant Query Performance Prediction (QPP) dynamic Weighted Reciprocal Rank Fusion router that provably mitigates noisy-stream rank dilution; (3) a Tier-Gated Neuro-Symbolic Dual Verifier coupled with an Exact Best-First Branch-and-Bound KG Relaxation solver over monotone finite lattices requiring zero LLM calls; and (4) chained BF16 cross-encoder scoring with constraint-grounded generative refinement (\parplus{}). We establish formal guarantees for global relaxation optimality and finite completeness (Theorem~1), deterministic core-constraint inviolability across verification, relaxation, and generative refinement (Theorem~2), and signal-aware QPP rank-dilution control (Proposition~3). Extensive evaluation on full ReDial ($n=4{,}623$), full INSPIRED ($n=267$), our newly constructed \hardconst{} benchmark ($500$ single-turn queries under gold and natural-language end-to-end regimes plus $50$ multi-turn scenarios), and multi-scale Qwen2.5 backbones (7B, 14B, 32B-AWQ) confirms that \argos{} achieves $0.2823$ Recall@10 and $0.4869$ Recall@50 on full ReDial ($+8.80$ and $+20.29$ points over Zero-Shot 32B, $p_{\mathrm{bonf}}<10^{-6}$, $0.0\%$ out-of-catalog hallucination), $100.0\%$ Gold and $94.54\%$ end-to-end satisfiable compliance on \hardconst{}, $100.0\%$ multi-turn state tracking, and $-61.7\%$ to $-62.1\%$ lower relaxation cost than static sequential dropping in under $8.4$\,ms per query.
+\end{abstract}
+
+\begin{keyword}
+Conversational recommender systems \sep Neuro-symbolic reasoning \sep Knowledge graph relaxation \sep Query performance prediction \sep Constraint satisfaction \sep Open-weight large language models
+\end{keyword}
+
+\end{frontmatter}
+
+% =========================================================================
+% SECTION 1: INTRODUCTION
+% =========================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Conversational recommender systems (CRS) elicit evolving user preferences across multi-turn dialogues and return grounded item suggestions \cite{jannach2021survey,li2018redial,hayati2020inspired}. While large language models (LLMs) deliver impressive conversational fluency and broad world knowledge \cite{he2023zeroshotcrs,wang2023ievalm}, deploying LLM-driven CRS over real-world structured catalogs exposes a sharp tension between \emph{conversational recall} and \emph{hard-constraint reliability}. Consider a realistic user query:
+\begin{quote}\small
+\emph{``Recommend a thriller directed by someone who frequently collaborates with Christopher Nolan, released after 2015, IMDb rating $\ge 8.0$, strictly NO horror, and rated PG-13 or gentler.''}
+\end{quote}
+Existing paradigms fail this tension from opposite extremes:
+\begin{enumerate}[leftmargin=*,nosep]
+    \item \textbf{Pure-LLM and Agentic RAG Systems Lack Deterministic Soundness:} Direct zero-shot prompting \cite{he2023zeroshotcrs} hallucinates out-of-catalog (OOC) items ($6.6\%$--$29.3\%$ in our controlled tests). Multi-agent LLM frameworks \cite{fang2024macrs,wang2024macrec} that delegate constraint filtering or query relaxation to an LLM critic suffer from long-context attention decay \cite{liu2024lost}, numeric/relational errors, and silent violation of non-negotiable user constraints. Moreover, \textsc{TraceBound} \cite{purkayastha2026tracebound} recently showed that letting LLM agents ``think before retrieval'' or self-assign uncalibrated routing weights actively \emph{degrades} KG retrieval accuracy.
+    \item \textbf{Rigid Deterministic Filters Over-Relax and Erode Open-Chat Recall:} Conversely, deterministic hybrid frameworks such as \textsc{MACS} \cite{huang2026macs} enforce SQL catalog filtering paired with a fixed sequential constraint-dropping order. Although reliable on flat tabular queries, static sequential dropping discards entire preferences instead of minimally widening numeric ranges or softening conjunctions—incurring severe preference-violation cost. Furthermore, applying hard symbolic filtering unconditionally to every casual preference in open-ended dialogue prunes valid targets and collapses Recall@50.
+\end{enumerate}
+
+To resolve this reliability--recall dilemma without costly LLM fine-tuning \cite{raj2026harpo,yue2026rar,yang2025reges}, we propose \textbf{\argos{}} (\emph{Adaptive Retrieval-Grounded Orchestration with Neuro-Symbolic Verification and Exact KG Relaxation}), an \emph{LLM-training-free} neuro-symbolic CRS built solely on local open-weight models and an in-memory typed KG. Figure~\ref{fig:arch} overviews the six-stage architecture. First, a single structured LLM profiling call extracts multi-perspective semantic queries, seed items, KG-grounded parametric candidates, and a typed constraint set $\mathcal{C} = \mathcal{C}_{\mathrm{sym}} \cup \mathcal{C}_{\mathrm{sem}}$ partitioned into a sacrifice priority hierarchy (\texttt{CORE}, \texttt{SOFT}, \texttt{OPTIONAL}). Second, four leakage-free retrieval streams—dense semantics, structured KG matching, multi-granularity train-only collaborative filtering, and KG-grounded parametric world knowledge—are fused via a scale-invariant Query Performance Prediction (QPP) dynamic Weighted Reciprocal Rank Fusion (WRRF) router that weights streams by unsupervised post-retrieval specificity rather than uncalibrated LLM guesses. Third, a \emph{Tier-Gated Neuro-Symbolic Dual Verifier} deterministically enforces binding constraints while soft-preserving casual open-chat hints; whenever binding constraints are over-constrained ($|\Match{\mathcal{C}}| < \tau$), an \emph{Exact Best-First Branch-and-Bound (B\&B) KG Relaxation} solver searches monotone finite lattices over a sub-millisecond KG \texttt{COUNT} oracle (zero LLM calls, $\approx 8$\,ms) to locate the globally minimum-cost relaxation that strictly preserves all \texttt{CORE} constraints. Finally, a BF16 cross-encoder feeds a constraint-grounded generative refinement stage (\parplus{}) whose output is projected onto the exact feasible KG set $\Match{\mathcal{C}^*}$, ensuring $0.0\%$ OOC hallucination and deterministic core compliance.
+
+\paragraph{Relationship to Preliminary Conference Version}
+This journal article substantially extends our preliminary conference paper \textsc{GRACE} \cite{phan2025grace} (SOICT 2025), which introduced a static three-stream KG-RAG pipeline backed by a proprietary cloud API (\texttt{Gemini 2.0 Flash}) without formal constraint modeling, verification, relaxation, or open-weight reproducibility. Over $75\%$ of the technical material here is entirely new (summarized in Table~\ref{tab:positioning}): (i) a typed neuro-symbolic constraint DSL, Tier-Gated Dual Verifier, and formal multi-turn session state machine; (ii) Exact Best-First B\&B KG Relaxation with formal optimality and core-inviolability theorems (Theorems~1--2); (iii) a four-stream leakage-free retriever integrating a 3-seed Multi-View Semantic-Behavioral Projector (\mvsb{}), closed-form $\mathrm{EASE}^R$+Directed Ridge, hybrid Dialogue-$k$NN, and a QPP Dynamic WRRF router with formal rank-dilution analysis (Proposition~3); (iv) chained BF16 cross-encoder and constraint-grounded generative refinement (\parplus{}); (v) the new \hardconst{} single-turn ($n=500$) and multi-turn ($n=50$) reliability benchmark; and (vi) exhaustive 100\% local open-weight experiments across 17 configurations, three Qwen2.5 scales (7B, 14B, 32B-AWQ), Bonferroni-corrected statistical tests, and an auditable error taxonomy.
+
+\paragraph{Summary of Contributions}
+\begin{enumerate}[leftmargin=*,nosep]
+    \item \textbf{LLM-Training-Free Neuro-Symbolic Architecture:} \argos{} unifies leakage-free four-stream retrieval, QPP-calibrated dynamic WRRF, Tier-Gated Dual Verification, Exact Minimum-Cost B\&B KG Relaxation, and constrained generative refinement (\parplus{}) under 100\% local open-weight inference.
+    \item \textbf{Formal Guarantees:} We prove global relaxation optimality and finite completeness over monotone KG lattices (Theorem~1 and Corollary~1), deterministic core-constraint inviolability across verification, relaxation, and generative refinement (Theorem~2), and a sufficient SNR-gating condition for QPP rank-dilution control (Proposition~3).
+    \item \textbf{\hardconst{} Benchmark:} We construct a programmatically grounded 500-query single-turn (six stress categories C1--C6 under both Gold and Natural-Language E2E protocols) and 50-scenario multi-turn benchmark carrying verified exact optimal relaxation costs.
+    \item \textbf{Multi-Scale Empirical \& Diagnostic Findings:} Across full ReDial ($n=4{,}623$), full INSPIRED ($n=267$), \hardconst{}, and three Qwen2.5 scales (7B/14B/32B), \argos{} establishes a superior Reliability--Recall Pareto frontier, empirically validates the \textsc{TraceBound} LLM-weight collapse ($-6.2$ points R@10 on ReDial, $p_{\mathrm{bonf}}=9.1\times 10^{-4}$), and reveals a decoupled scaling law separating open-chat recall (architecture-dominated even at 7B) from NL-to-DSL symbolic parsing (emergent phase transition from 7B to 32B).
+\end{enumerate}
+
+% =========================================================================
+% SECTION 2: RELATED WORK
+% =========================================================================
+\section{Related Work}
+\label{sec:related}
+
+\begin{table*}[t]
+\centering
+\caption{Structural comparison of \argos{} against preliminary conference work \textsc{GRACE} \cite{phan2025grace} and recent conversational or constraint-aware recommender systems.}
+\label{tab:positioning}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+\textbf{System} & \textbf{LLM Fine-Tune} & \textbf{KG \& CF Fusion} & \textbf{Calibrated Routing} & \textbf{Hard Core Verify} & \textbf{Min-Cost Relax} & \textbf{Multi-Turn State} & \textbf{100\% Local Open} \\
+\midrule
+UniCRS \cite{wang2022unicrs} / DCRS \cite{dao2024dcrs} & Required & KG Only & No & No & No & No & Yes \\
+GRACE \cite{phan2025grace} (SOICT'25, Prelim.) & Free & Static 3-Stream & No (Fixed) & No & No & No & No (Gemini API) \\
+MACRS \cite{fang2024macrs} / MACRec \cite{wang2024macrec} & Free & LLM-Only & No & No & No & Prompt & No (GPT API) \\
+G-CRS \cite{qiu2025gcrs} (PAKDD'25) & Free & PPR + ICL & No & No & No & No & Partial \\
+CARE \cite{li2026care} (ECIR'26) & Free (+2.7M Ext.) & Ext.\ SeqRec+LLM & No & No & No & No & Partial \\
+HARPO \cite{raj2026harpo} (2026) & Required (SFT+RL) & 21 Tool VTOs & RL Policy & No & No & Yes & Partial \\
+DualAgent-Rec \cite{zhang2026dualagent} (2026) & Free & Tabular & No & Yes & $\varepsilon$-Relax & No & Partial \\
+MACS \cite{huang2026macs} (2026) & Free & SQL Only & No & Yes (SQL) & Static Drop & Yes & No (API) \\
+\midrule
+\textbf{\argos{} (Ours)} & \textbf{Free (+SBNet/CF)} & \textbf{4-Stream + CF} & \textbf{QPP (Prop.~3)} & \textbf{Tier-Gated (Thm~2)} & \textbf{Exact B\&B (Thm~1)} & \textbf{Typed State} & \textbf{Yes (7B--32B)} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\subsection{Knowledge-Graph and Retrieval-Augmented CRS}
+Early CRS leveraged external knowledge graphs such as DBpedia and ConceptNet to align conversational context with catalog entities, including \textsc{KBRD} \cite{chen2019kbrd}, \textsc{KGSF} \cite{zhou2020kgsf}, and prompt-unified \textsc{UniCRS} \cite{wang2022unicrs}. Zero-shot LLMs \cite{he2023zeroshotcrs} brought strong conversational comprehension but introduced popularity bias and catalog hallucinations \cite{wang2023ievalm}. Demonstration-augmented \textsc{DCRS} \cite{dao2024dcrs} and reciprocal \textsc{ReGeS} \cite{yang2025reges} improved grounding via task-specific fine-tuning.
+
+To keep the backbone LLM frozen, recent retrieval-augmented CRS combine frozen LLMs with external graph or collaborative modules: \textsc{CRAG} \cite{zhu2025crag} adds reflective collaborative retrieval; \textsc{G-CRS} \cite{qiu2025gcrs} uses Personalized PageRank over a conversation--entity graph for in-context exemplars; \textsc{KG-Explainable CRS} \cite{qiu2025reasoning} grounds explanations in KG paths; \textsc{CARE} \cite{li2026care} pairs a lightweight $2.7$M-parameter sequential recommender with LLM selection-then-reranking; \textsc{LatentCRS} \cite{li2026latentcrs} aligns semantic and behavioral spaces via variational EM; and \textsc{LumiCRS} \cite{wang2026lumicrs} targets long-tail recall via asymmetric contrastive prototypes. Unlike these methods—which treat constraints solely as soft retrieval cues—\argos{} couples lightweight train-only multi-granularity collaborative alignment (\mvsb{} + closed-form $\mathrm{EASE}^R$ \cite{steck2019ease}) with deterministic neuro-symbolic verification and exact minimum-cost KG relaxation.
+
+\subsection{Agentic and Constraint-Aware Recommendation}
+Multi-agent LLM frameworks such as \textsc{MACRS} \cite{fang2024macrs}, \textsc{MACRec} \cite{wang2024macrec}, and \textsc{RA-Rec} \cite{kemper2024rarec} coordinate planner, analyst, and reflector agents via \textsc{ReAct} loops \cite{yao2023react}, while \textsc{HARPO} \cite{raj2026harpo} and \textsc{RAR} \cite{yue2026rar} apply reinforcement learning to align tool calls and retrieval. Crucially, \textsc{TraceBound} \cite{purkayastha2026tracebound} exposed a systemic failure mode on text-rich KGs: uncalibrated LLM ``thinking before retrieval'' triggers redundant queries, zero-result loops, and ranking degradation. Closest to our reliability objectives are \textsc{DualAgent-Rec} \cite{zhang2026dualagent} (adaptive $\varepsilon$-relaxation for static multi-objective e-commerce) and \textsc{MACS} \cite{huang2026macs} (pairing an LLM shopping agent with a deterministic SQL merchant agent supporting progressive relaxation and multi-turn state tracking). Table~\ref{tab:positioning} highlights how \argos{} extends beyond \textsc{MACS}: rather than static sequential dropping over flat SQL tables, \argos{} operates over multi-hop KG relations and plot semantics, introduces Tier-Gated verification to protect open-chat recall, and computes exact minimum-cost relaxations via Best-First B\&B.
+
+\subsection{Constraint Diagnosis, Relaxation, and QPP}
+Classical knowledge-based recommenders diagnosed over-constrained user requirements via minimal unsatisfiable subsets and direct diagnosis algorithms such as \textsc{FastDiag} \cite{felfernig2012fastdiag,uta2024kbrs,uta2025learningdiag}. \argos{} brings this formal diagnosis tradition into LLM-driven KG-CRS via typed, monotone, multi-level relaxation lattices solved by Best-First B\&B over sub-millisecond KG set intersections. For retrieval fusion, we replace static Reciprocal Rank Fusion \cite{cormack2009rrf} and uncalibrated LLM weights with unsupervised Query Performance Prediction (QPP) indicators—Normalized Query Commitment (NQC) \cite{shtok2012nqc}, top-$k$ score margins, rank entropy, and scale-invariant KG selectivity. Finally, we complement simulation-based CRS evaluation \cite{yoon2024usersim,bernard2026usersimcrsv2} with deterministic, programmatically verified multi-turn state-tracking tests.
+
+% =========================================================================
+% SECTION 3: PROBLEM FORMULATION & THEORETICAL FOUNDATIONS
+% =========================================================================
+\section{Problem Formulation and Theoretical Foundations}
+\label{sec:theory}
+
+\subsection{Typed Knowledge Graph and Constraint DSL}
+\label{sec:dsl}
+Let $\KG = (\mathcal{V}, \mathcal{E}, \mathcal{A})$ be a finite, typed item knowledge graph where $\mathcal{V}$ is the closed catalog of $N = |\mathcal{V}|$ movies, $\mathcal{E}$ comprises typed relational edges linking items to entities (genres, directors, actors, writers, countries, languages, studios), and $\mathcal{A}$ maps each $v \in \mathcal{V}$ to scalar attributes (release year, IMDb rating, runtime, ordinal MPAA ceiling level $\in \{0,\dots,4\}$, awards flag) and rich plot metadata $t_v$.
+
+Given a dialogue history $H_t$ up to turn $t$, user intent is represented as a decomposed constraint set $\mathcal{C} = \mathcal{C}_{\mathrm{sym}} \cup \mathcal{C}_{\mathrm{sem}}$, where $\mathcal{C}_{\mathrm{sem}}$ contains open-world plot/pragmatic predicates verified neurally and $\mathcal{C}_{\mathrm{sym}} = \{c_1, \dots, c_m\}$ contains typed symbolic constraints. Each $c_j = (f_j, \mathrm{op}_j, \mathrm{val}_j, \pi_j)$ consists of:
+\begin{itemize}[leftmargin=*,nosep]
+    \item a KG attribute $f_j$ from the 12-field schema \{\texttt{genre}, \texttt{director}, \texttt{actor}, \texttt{writer}, \texttt{year}, \texttt{imdb\_rating}, \texttt{runtime}, \texttt{mpaa}, \texttt{country}, \texttt{language}, \texttt{studio}, \texttt{awards}\};
+    \item a deterministic operator $\mathrm{op}_j$ from the 10-operator vocabulary \{\texttt{IN}, \texttt{ALL}, \texttt{NOT\_IN}, \texttt{EQ}, \texttt{GTE}, \texttt{LTE}, \texttt{BETWEEN}, \texttt{MAX\_MPAA}, \texttt{HOP2\_COLLAB}, \texttt{DROP}\};
+    \item a typed value $\mathrm{val}_j$ and priority tier $\pi_j \in \{\texttt{CORE}, \texttt{SOFT}, \texttt{OPTIONAL}\}$ inducing the sacrifice weight:
+    \begin{align}
+    \label{eq:weights}
+        \alpha(\texttt{CORE}) &= +\infty, \nonumber \\
+        \alpha(\texttt{SOFT}) &= 1.0, \qquad \alpha(\texttt{OPTIONAL}) = 0.35.
+    \end{align}
+\end{itemize}
+Each $c_j$ evaluates deterministically over inverted indexes and sorted numeric arrays of $\KG$ to its exact satisfying subset $\Match{c_j} \subseteq \mathcal{V}$, with $\Match{\texttt{DROP}} = \mathcal{V}$. For any subset $\mathcal{C}' \subseteq \mathcal{C}_{\mathrm{sym}}$, the exact feasible catalog subset is $\Match{\mathcal{C}'} = \bigcap_{c \in \mathcal{C}'} \Match{c}$. Let $\mathcal{C}_{\mathrm{core}} = \{c_j \in \mathcal{C}_{\mathrm{sym}} : \pi_j = \texttt{CORE}\}$ be the non-negotiable core subset and $\tau \in \mathbb{Z}_{>0}$ (default $\tau = 3$) the minimum required candidate cardinality.
+
+\subsection{Monotone Relaxation Lattices and Optimization Problem}
+\label{sec:lattice}
+\begin{definition}[Monotone Finite Relaxation Lattice]
+\label{def:lattice}
+For each symbolic constraint $c_j \in \mathcal{C}_{\mathrm{sym}}$, its finite relaxation lattice is an ordered sequence $\mathcal{L}(c_j) = (c_j^{(0)}, c_j^{(1)}, \dots, c_j^{(L_j)})$ equipped with unit costs $\delta(c_j, c_j^{(l)}) \in [0, 1]$ satisfying:
+\begin{enumerate}[leftmargin=*,nosep]
+    \item \emph{Identity root:} $c_j^{(0)} = c_j$ with $\delta(c_j, c_j^{(0)}) = 0$.
+    \item \emph{Core singleton:} If $\pi_j = \texttt{CORE}$, then $L_j = 0$, i.e., $\mathcal{L}(c_j) = (c_j^{(0)})$.
+    \item \emph{Set-inclusion and cost monotonicity:} For every $0 \le l < L_j$,
+    \begin{align}
+        \Match{c_j^{(l)}} &\subseteq \Match{c_j^{(l+1)}}, \nonumber \\
+        0 \le \delta(c_j, c_j^{(l)}) &\le \delta(c_j, c_j^{(l+1)}) \le 1. \label{eq:mono}
+    \end{align}
+    \item \emph{Tautological terminus (non-core):} If $\pi_j \neq \texttt{CORE}$, then $c_j^{(L_j)} = \texttt{DROP}$ with $\Match{c_j^{(L_j)}} = \mathcal{V}$ and $\delta(c_j, c_j^{(L_j)}) = 1$.
+\end{enumerate}
+\end{definition}
+
+In \argos{}, non-core lattices instantiate domain-faithful gradual steps prior to \texttt{DROP}: (i) \emph{numeric widening} widens year by $\Delta \in \{3,7,15,30\}$ ($\delta = \min(0.90, \Delta/40)$), IMDb rating by $\Delta \in \{0.3, 0.7, 1.2, 2.0\}$ ($\delta = \min(0.90, \Delta/3.0)$), and runtime by $\Delta \in \{15, 30, 60\}$\,min ($\delta = \min(0.90, \Delta/90)$); (ii) \emph{creator relaxation} softens \texttt{ALL} $\to$ \texttt{IN} ($\delta=0.30$) $\to$ \texttt{HOP2\_COLLAB} ($\delta=0.65$), or single-entity \texttt{IN/EQ} $\to$ \texttt{HOP2\_COLLAB} ($\delta=0.55$); (iii) \emph{genre relaxation} relaxes \texttt{ALL} $\to$ \texttt{IN} ($\delta=0.25$) and expands via data-driven KG Jaccard genre co-occurrence neighbors ($\delta = 0.40 + 0.25(1 - \mathrm{sim}_{\KG})$ for top-1 and $0.60 + 0.25(1 - \bar{\mathrm{sim}}_{\KG})$ for top-3); and (iv) \emph{non-core MPAA} raises the ordinal ceiling by one tier ($\delta=0.55$).
+
+Let $\mathcal{S} = \prod_{j=1}^{m} \{0, \dots, L_j\}$ be the product state space, where each level vector $\mathbf{l} = (l_1, \dots, l_m) \in \mathcal{S}$ induces the relaxed set $\mathcal{C}(\mathbf{l}) = \{c_1^{(l_1)}, \dots, c_m^{(l_m)}\}$ with weighted cost
+\begin{equation}
+\label{eq:relax_obj}
+    J(\mathbf{l}) = \sum_{j=1}^{m} \alpha(\pi_j)\,\delta\!\left(c_j, c_j^{(l_j)}\right),
+\end{equation}
+using $\infty \cdot 0 = 0$. The \textbf{Cardinality-Constrained Minimum-Cost KG Relaxation Problem} is:
+\begin{equation}
+\label{eq:opt_problem}
+    \mathbf{l}^* \in \arg\min_{\mathbf{l} \in \mathcal{S}} J(\mathbf{l}) \quad \text{s.t.} \quad \big|\Match{\mathcal{C}(\mathbf{l})}\big| \ge \tau.
+\end{equation}
+
+\subsection{Formal Guarantees}
+\label{sec:theorems}
+
+\begin{theorem}[Global Optimality and Completeness of Best-First B\&B KG Relaxation]
+\label{thm:optimality}
+Suppose every constraint $c_j \in \mathcal{C}_{\mathrm{sym}}$ has a monotone finite lattice $\mathcal{L}(c_j)$ satisfying Definition~\ref{def:lattice}, and let Algorithm~\ref{alg:bnb} run with expansion budget $B_{\max} \ge |\mathcal{S}| = \prod_{j \notin \mathcal{I}_{\mathrm{core}}} (L_j + 1)$ (where $\mathcal{I}_{\mathrm{core}} = \{j : \pi_j = \texttt{CORE}\}$). Then:
+\begin{enumerate}[leftmargin=*,nosep]
+    \item \textbf{Feasibility Certificate:} Problem~\eqref{eq:opt_problem} admits a finite-cost feasible solution if and only if $|\Match{\mathcal{C}_{\mathrm{core}}}| \ge \tau$.
+    \item \textbf{Global Optimality:} Whenever $|\Match{\mathcal{C}_{\mathrm{core}}}| \ge \tau$, the first state $\mathbf{l}^*$ popped from the min-heap satisfying $|\Match{\mathcal{C}(\mathbf{l}^*)}| \ge \tau$ is globally optimal: $J(\mathbf{l}^*) \le J(\mathbf{l})$ for every feasible $\mathbf{l} \in \mathcal{S}$. (Even for finite $B_{\max} < |\mathcal{S}|$, any state returned with status \texttt{relaxed\_optimal} is still provably globally optimal.)
+    \item \textbf{Finite Completeness:} Algorithm~\ref{alg:bnb} terminates with either an exact global optimum or a sound core-infeasibility certificate after at most $|\mathcal{S}|$ state expansions.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+\emph{(1) Feasibility Certificate:} By Definition~\ref{def:lattice}(2), every $\mathbf{l} \in \mathcal{S}$ has $l_j = 0$ for all $j \in \mathcal{I}_{\mathrm{core}}$, so $\Match{\mathcal{C}(\mathbf{l})} = \Match{\mathcal{C}_{\mathrm{core}}} \cap \bigcap_{j \notin \mathcal{I}_{\mathrm{core}}} \Match{c_j^{(l_j)}} \subseteq \Match{\mathcal{C}_{\mathrm{core}}}$. Thus $|\Match{\mathcal{C}(\mathbf{l})}| \le |\Match{\mathcal{C}_{\mathrm{core}}}|$ for all $\mathbf{l} \in \mathcal{S}$; if $|\Match{\mathcal{C}_{\mathrm{core}}}| < \tau$, no feasible solution exists. Conversely, the maximal non-core relaxation $\mathbf{l}^{\max}$ ($l^{\max}_j = 0$ for $j \in \mathcal{I}_{\mathrm{core}}$, $l^{\max}_j = L_j$ for $j \notin \mathcal{I}_{\mathrm{core}}$) yields $\Match{\mathcal{C}(\mathbf{l}^{\max})} = \Match{\mathcal{C}_{\mathrm{core}}}$ by Definition~\ref{def:lattice}(4) with finite cost $\sum_{j \notin \mathcal{I}_{\mathrm{core}}} \alpha(\pi_j) < \infty$. Hence $|\Match{\mathcal{C}_{\mathrm{core}}}| \ge \tau$ is necessary and sufficient.
+
+\emph{(2) Global Optimality:} Consider the DAG $(\mathcal{S}, \mathcal{T})$ with directed edges $\mathbf{l} \to \mathbf{l} + \mathbf{e}_j$ ($j \notin \mathcal{I}_{\mathrm{core}}, l_j < L_j$). Every $\mathbf{l} \in \mathcal{S}$ is reachable from $\mathbf{0}$ in $\sum_j l_j$ steps, and by Definition~\ref{def:lattice}(3) with $\alpha(\pi_j) > 0$, every edge increment is non-negative:
+\begin{align}
+    J(\mathbf{l} + \mathbf{e}_j) - J(\mathbf{l})
+    &= \alpha(\pi_j)\big[\delta(c_j, c_j^{(l_j+1)}) \nonumber \\
+    &\qquad - \delta(c_j, c_j^{(l_j)})\big] \ge 0.
+\end{align}
+Because edge increments are non-negative and $\mathbf{0}$ is the unique root, min-heap extraction pops states in monotonically non-decreasing order of $J(\mathbf{l})$: for any state $\mathbf{l}'$ remaining on the heap or unvisited when $\mathbf{l}^*$ is popped, its frontier ancestor $\tilde{\mathbf{l}}$ on a path $\mathbf{0} \leadsto \tilde{\mathbf{l}} \leadsto \mathbf{l}'$ satisfies $J(\mathbf{l}') \ge J(\tilde{\mathbf{l}}) \ge J(\mathbf{l}^*)$. Hence no feasible state in $\mathcal{S}$ has strictly lower cost than $\mathbf{l}^*$.
+
+\emph{(3) Finite Completeness:} Each state in $\mathcal{S}$ enters \texttt{Vis} at most once and $|\mathcal{S}| < \infty$. Because $\mathbf{l}^{\max} \in \mathcal{S}$ is reachable and feasible whenever $|\Match{\mathcal{C}_{\mathrm{core}}}| \ge \tau$, the algorithm pops an optimal feasible state in at most $|\mathcal{S}| \le B_{\max}$ expansions.
+\end{proof}
+
+\begin{corollary}[Complexity and Zero Budget Exhaustion]
+\label{cor:complexity}
+Let $T_{\mathrm{idx}}$ be the cost of a single KG inverted-index or binary-search lookup and $E \le \min(B_{\max}, |\mathcal{S}|)$ the number of states expanded. Algorithm~\ref{alg:bnb} runs in time
+\begin{equation}
+    O\!\left(\sum_{j=1}^{m} (L_j + 1)\,T_{\mathrm{idx}} \;+\; E\,m\,\big(\bar{S}_{\min} + \log |\mathcal{S}|\big)\right),
+\end{equation}
+where $\bar{S}_{\min} = \min_j |S_{j, l_j}|$ bounds smallest-first early-exiting set intersection. In conversational CRS where typically $m \le 6$ and $L_j \le 5$, $B_{\max} = 5{,}000$ is never exhausted in practice ($0/1{,}000$ Gold+E2E queries; empirically $\max E = 172$ on Gold and $443$ on E2E).
+\end{corollary}
+
+\begin{theorem}[Provable Core Inviolability across Verification, Relaxation, and Generative Refinement]
+\label{thm:core}
+Let $\mathcal{C}_{\mathrm{sym}}$ be the active symbolic constraint set evaluated by \argos{} on a turn with non-empty core constraints $\mathcal{C}_{\mathrm{core}} \neq \emptyset$. Under Tier-Gated Neuro-Symbolic Dual Verification (Stages~4a--4b), Exact B\&B Relaxation (Stage~5), and Constrained Generative Refinement (Stage~6b), every item $m \in \hat{R}_K$ output by \argos{} satisfies:
+\begin{equation}
+    \forall m \in \hat{R}_K:\quad m \in \mathcal{V} \;\land\; m \in \Match{\mathcal{C}_{\mathrm{core}}},
+\end{equation}
+guaranteeing $0.0\%$ out-of-catalog hallucination and $100.0\%$ core-constraint satisfaction with respect to $\mathcal{C}_{\mathrm{core}}$ and $\KG$, even when $\mathcal{C}_{\mathrm{sym}}$ is over-constrained or core-infeasible.
+\end{theorem}
+
+\begin{proof}
+We verify set invariance across Stages~4--6.
+\emph{Tier-Gate:} By Eq.~\eqref{eq:tiergate}, $\mathcal{C}_{\mathrm{core}} \neq \emptyset$ implies $\mathsf{IsBinding}(\mathcal{C}_{\mathrm{sym}}) = \texttt{True}$, unconditionally activating deterministic Stage~4a enforcement.
+\emph{Stage 4a:} Every retained candidate satisfies $m \in \mathcal{V} \cap \Match{\mathcal{C}_{\mathrm{sym}}} \subseteq \Match{\mathcal{C}_{\mathrm{core}}}$; if $|V_{\mathrm{pass}}| < \tau$, Symbolic Rescue augments solely from $\Match{\mathcal{C}_{\mathrm{sym}}} \subseteq \Match{\mathcal{C}_{\mathrm{core}}}$.
+\emph{Stage 4b:} Neural semantic scoring over $\mathcal{C}_{\mathrm{sem}}$ operates strictly inside $V_{\mathrm{pass}}$; its soft-floor demotion only re-orders rejected items behind passed items within $V_{\mathrm{pass}}$ and never introduces any item outside $\Match{\mathcal{C}_{\mathrm{core}}}$.
+\emph{Stage 5:} If $|V_{\mathrm{pass}}| < \tau$ persists, Algorithm~\ref{alg:bnb} executes. If $|\Match{\mathcal{C}_{\mathrm{core}}}| < \tau$, it returns \texttt{infeasible\_core} with feasible set $F = \Match{\mathcal{C}_{\mathrm{core}}} \setminus E_{\mathrm{excl}}$ and suppresses Stage~6b generation without injecting non-core fallbacks. Otherwise, Theorem~\ref{thm:optimality} returns $\mathbf{l}^*$ with $l^*_j = 0$ for all $j \in \mathcal{I}_{\mathrm{core}}$, so $F = \Match{\mathcal{C}(\mathbf{l}^*)} \setminus E_{\mathrm{excl}} \subseteq \Match{\mathcal{C}_{\mathrm{core}}}$.
+\emph{Stages 6a--6b:} Stage~6a scores only items in $F$. In Stage~6b (\parplus{}), every generated title is resolved strictly onto $\mathcal{V}$ via canonical KG lookup and filtered by the hard-set projection $m \in F$ before RRF blending. Thus $\hat{R}_K \subseteq F \subseteq \mathcal{V} \cap \Match{\mathcal{C}_{\mathrm{core}}}$.
+\end{proof}
+
+\begin{remark}[Symbolic Execution Soundness vs.\ End-to-End Parsing Fidelity]
+\label{rem:scope}
+Theorem~\ref{thm:core} guarantees $100.0\%$ compliance with respect to the \emph{active DSL specification} $\mathcal{C}_{\mathrm{core}}$ passed to Stage~4a (empirically confirmed by $500/500 = 100.0\%$ Gold compliance in Table~\ref{tab:hardconst}). Under natural-language end-to-end execution, overall compliance is bounded by Stage~1's semantic parsing fidelity ($86.6\%$ CPR at 32B), where every observed failure stems from Stage~1 omitting or mistagging a core tier rather than from downstream symbolic execution (Section~\ref{sec:error_taxonomy}).
+\end{remark}
+
+\begin{proposition}[Signal-Aware QPP Rank-Dilution Control]
+\label{prop:qpp}
+Consider $S=4$ retrieval streams with reciprocal rank scores $\rho_s(m) = \mathbb{I}[m \in R_s]/(k_s + r_s(m)) \in [0, (k_s+1)^{-1}]$ fused via $f_{\mathbf{w}}(m) = \sum_{s=1}^{S} w_s \rho_s(m)$ for $\mathbf{w} \in \Delta^{S-1}$. On query $q$, partition active streams into an informative subset $\mathcal{I}_q$ (where true target $m^*$ attains margin $\Delta_s(m^*, m) = \rho_s(m^*) - \rho_s(m) \ge \gamma > 0$ over distractor $m$) and a noisy subset $\mathcal{N}_q = \{1,\dots,S\}\setminus\mathcal{I}_q$ (where $m$ outranks $m^*$ by at most $\eta_{\max} = \max_{s\in\mathcal{N}_q} (k_s+1)^{-1}$). Let $W_{\mathcal{N}}(\mathbf{w}) = \sum_{s \in \mathcal{N}_q} w_s$. Then:
+\begin{enumerate}[leftmargin=*,nosep]
+    \item \textbf{Rank-Preservation Margin:} $f_{\mathbf{w}}(m^*) > f_{\mathbf{w}}(m)$ holds whenever
+    \begin{equation}
+        W_{\mathcal{N}}(\mathbf{w}) < \frac{\gamma}{\gamma + \eta_{\max}}.
+    \end{equation}
+    \item \textbf{Strict Dominance over Static Prior $\mathbf{b}$:} Let $\mathbf{w}^{\mathrm{qpp}}$ scale a fixed 4-stream base prior $\mathbf{b} \in \Delta^{S-1}$ by unsupervised specificity $\sigma_s(q) \in [0.1, 1.0]$ via $w^{\mathrm{qpp}}_s \propto b_s \cdot \sigma_s(q)$ (Section~\ref{sec:qpp}, holding $\psi_s = 1$). Whenever informative streams exhibit strictly sharper post-retrieval specificity than noisy streams, $\underline{\sigma}_{\mathcal{I}} = \min_{s \in \mathcal{I}_q} \sigma_s(q) > \max_{s' \in \mathcal{N}_q} \sigma_{s'}(q) = \overline{\sigma}_{\mathcal{N}}$, QPP gating strictly reduces noisy-stream mass and widens the worst-case score margin over static weights $\mathbf{b}$:
+    \begin{equation}
+        W_{\mathcal{N}}(\mathbf{w}^{\mathrm{qpp}}) < W_{\mathcal{N}}(\mathbf{b}).
+    \end{equation}
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+Expanding $f_{\mathbf{w}}(m^*) - f_{\mathbf{w}}(m)$ yields:
+\begin{align}
+    f_{\mathbf{w}}(m^*) - f_{\mathbf{w}}(m)
+    &= \sum_{s \in \mathcal{I}_q} w_s \Delta_s(m^*, m) \nonumber \\
+    &\quad - \sum_{s' \in \mathcal{N}_q} w_{s'} \big(\rho_{s'}(m) - \rho_{s'}(m^*)\big) \nonumber \\
+    &\ge (1 - W_{\mathcal{N}}(\mathbf{w}))\gamma - W_{\mathcal{N}}(\mathbf{w})\eta_{\max}. \label{eq:margin_lb}
+\end{align}
+Enforcing positivity yields Part~(1). For Part~(2), set $B_{\mathcal{I}} = \sum_{s\in\mathcal{I}_q} b_s > 0$ and $B_{\mathcal{N}} = \sum_{s'\in\mathcal{N}_q} b_{s'} > 0$. Since $\overline{\sigma}_{\mathcal{N}} < \underline{\sigma}_{\mathcal{I}}$,
+\begin{align}
+    \frac{W_{\mathcal{N}}(\mathbf{w}^{\mathrm{qpp}})}{1 - W_{\mathcal{N}}(\mathbf{w}^{\mathrm{qpp}})}
+    &= \frac{\sum_{s'\in\mathcal{N}_q} b_{s'}\sigma_{s'}(q)}{\sum_{s\in\mathcal{I}_q} b_s\sigma_s(q)} \nonumber \\
+    &\le \frac{\overline{\sigma}_{\mathcal{N}}}{\underline{\sigma}_{\mathcal{I}}}\,\frac{B_{\mathcal{N}}}{B_{\mathcal{I}}}
+    < \frac{B_{\mathcal{N}}}{B_{\mathcal{I}}}
+    = \frac{W_{\mathcal{N}}(\mathbf{b})}{1 - W_{\mathcal{N}}(\mathbf{b})}.
+\end{align}
+Monotonicity of $x \mapsto x/(1-x)$ on $(0,1)$ gives $W_{\mathcal{N}}(\mathbf{w}^{\mathrm{qpp}}) < W_{\mathcal{N}}(\mathbf{b})$, which strictly increases the lower bound~\eqref{eq:margin_lb} (slope $-(\gamma+\eta_{\max}) < 0$). Incorporating the Stage~3 query-cue multipliers $\psi_s(q) \ge 1$ simply replaces $\sigma_s(q)$ by the effective specificity $\tilde{\sigma}_s(q) = \psi_s(q)\,\sigma_s(q)$ with an identical proof whenever query cues boost informative streams. Conversely, an uncalibrated LLM router assigning excess weight to an empty or high-entropy stream inflates $W_{\mathcal{N}}(\mathbf{w})$, formally explaining the \textsc{TraceBound} \cite{purkayastha2026tracebound} collapse empirically verified in Section~\ref{sec:ablations}.
+\end{proof}
+
+% =========================================================================
+% SECTION 4: THE ARGOS-NS FRAMEWORK
+% =========================================================================
+\section{The \argos{} Framework}
+\label{sec:method}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig0_architecture.pdf}
+    \caption{End-to-end six-stage architecture of \argos{}. Exactly two open-weight LLM calls (Stage~1 Profiler and Stage~6b Constrained \parplus{}, or one call in \texttt{Stage-1 Only} mode) interact with four leakage-free retrieval streams, an unsupervised QPP dynamic WRRF router, a Tier-Gated Neuro-Symbolic Dual Verifier, and a zero-LLM-call Exact Best-First B\&B KG Relaxation engine.}
+    \label{fig:arch}
+\end{figure*}
+
+Figure~\ref{fig:arch} depicts \argos{}'s six-stage execution pipeline. Every module is deterministic given a fixed seed and frozen open-weight checkpoints, requiring zero fine-tuning of the LLM backbone.
+
+\subsection{Stage 1: Typed Intent Profiling and Formal Multi-Turn State Machine}
+\label{sec:stage1}
+Given dialogue history $H_t$, a single structured JSON call to an open-weight LLM profiler extracts: (i) a preference summary and up to three multi-perspective semantic queries $Q_{\mathrm{sem}}$; (ii) liked and disliked movie mentions $E_{\mathrm{like}}, E_{\mathrm{dislike}}$ (augmented by regex extraction of inline \texttt{Title (YYYY)} mentions); (iii) up to 25 parametric candidate titles $P_0$; and (iv) the decomposed constraint set $\mathcal{C}_t = \mathcal{C}_{\mathrm{sym},t} \cup \mathcal{C}_{\mathrm{sem},t}$ with explicit priority tiers. Explicit exclusions (\texttt{NOT\_IN}), age-rating safety ceilings (\texttt{MAX\_MPAA}), and stated core genres/creators map to \texttt{CORE}, while numeric thresholds and secondary attributes default to \texttt{SOFT} or \texttt{OPTIONAL} unless strictly mandated.
+
+Across multi-turn sessions, \argos{} maintains a typed persistent state $S_t = (\mathcal{C}^{\mathrm{sess}}_{\mathrm{sym},t}, \mathcal{C}^{\mathrm{sess}}_{\mathrm{sem},t}, E^{\mathrm{sess}}_{\mathrm{like},t}, E^{\mathrm{sess}}_{\mathrm{dislike},t})$ updated from $S_{t-1}$ and turn extraction $(\mathcal{C}_t, L_t)$—where $L_t$ contains explicitly lifted exclusions $(f, v)$—via three formal transition operators over $\mathcal{F}_{\mathrm{sc}} = \{\texttt{year}, \texttt{imdb\_rating}, \texttt{runtime}, \texttt{mpaa}\}$:
+\begin{align}
+    \tilde{\mathcal{C}}_{t-1} &= \mathsf{StripExcl}\big(\mathcal{C}^{\mathrm{sess}}_{\mathrm{sym},t-1}, L_t \cup \mathrm{Pos}(\mathcal{C}_{\mathrm{sym},t})\big), \label{eq:st_rev} \\
+    \hat{\mathcal{C}}_{t-1} &= \{c \in \tilde{\mathcal{C}}_{t-1} : f(c) \notin \mathcal{F}_{\mathrm{sc}} \cap \mathrm{Fields}(\mathcal{C}_{\mathrm{sym},t})\}, \label{eq:st_over} \\
+    \mathcal{C}^{\mathrm{sess}}_{\mathrm{sym},t} &= \mathrm{Dedup}\big(\hat{\mathcal{C}}_{t-1} \cup \{c \in \mathcal{C}_{\mathrm{sym},t} : \mathrm{op}(c) \neq \texttt{DROP}\}\big), \label{eq:st_acc}
+\end{align}
+Here $\mathsf{StripExcl}$ removes lifted or positively re-requested values from prior \texttt{NOT\_IN} clauses (dropping the clause if empty), Eq.~\eqref{eq:st_over} overwrites stale scalar bounds on the same field, and Eq.~\eqref{eq:st_acc} accumulates non-conflicting constraints without drift.
+
+\subsection{Stage 2: Leakage-Free Four-Stream Hybrid Retrieval}
+\label{sec:stage2}
+Eliminating artificial top-20 truncation, each active stream retrieves up to $n_{\mathrm{stream}} = 150$ items into a unified $K_{\mathrm{pool}} = 300$ candidate pool:
+\begin{enumerate}[leftmargin=*,nosep]
+    \item \textbf{Multi-Query Semantic Stream (\texttt{sem}):} Encodes $Q_{\mathrm{sem}}$ plus an immediate last-two-turn conversational anchor via \texttt{BAAI/bge-large-en-v1.5} \cite{xiao2024cpack} over an exact cosine FAISS index of KG movie descriptions, taking max similarity across queries.
+    \item \textbf{Structured KG Stream (\texttt{con}):} Evaluates every active $c_j \in \mathcal{C}_{\mathrm{sym}}$ via inverted indexes and binary search over sorted numeric arrays. Items satisfying all \texttt{CORE} clauses are ranked by priority-weighted satisfaction ($\omega_{\mathrm{core}}{=}3.0, \omega_{\mathrm{soft}}{=}1.5, \omega_{\mathrm{opt}}{=}0.75$) plus a mild IMDb/recency tie-breaker, while logging exact $|\Match{\mathcal{C}_{\mathrm{sym}}}|$ for QPP selectivity.
+    \item \textbf{Multi-Granularity Train-Only Collaborative Stream (\texttt{col}):} Fitted \emph{strictly on the training split} (zero dev/test leakage; supporting tail holdout during dev CV), \texttt{col} fuses four signals:
+    \begin{itemize}[leftmargin=*,nosep]
+        \item \emph{3-Seed Multi-View Semantic-Behavioral Projector (\mvsb{}, weight $0.48$):} A compact neural projector ($\approx 2.2$M params/member, trained in $<15$\,s on GPU with AdamW, cosine annealing, and label smoothing $0.10$) mapping four dialogue views $\mathbf{x} = [\mathbf{u}_{\mathrm{full}};\, \mathbf{u}_{\mathrm{last}};\, \mathbf{u}_{\mathrm{seed}};\, \mathbf{u}_{\mathrm{genre}}]$ into a residual LayerNorm-GELU vector $\mathbf{h}(\mathbf{x}) \in \mathbb{R}^{512}$ and scoring each item $v \in \mathcal{V}$ via:
+        \begin{align}
+        \label{eq:mvsb}
+            s_{\mathrm{sb}}(\mathbf{x}, v) &= \kappa \langle \hat{\mathbf{h}}, \widehat{\mathbf{W}\mathbf{e}_v} \rangle + \langle \mathbf{h}, \mathbf{v}^{\mathrm{cf}}_v \rangle \nonumber \\
+            &\quad + b_v + \beta \langle \mathbf{u}_{\mathrm{last}}, \mathbf{e}_v \rangle,
+        \end{align}
+        uniting a KG-semantic item head (for cold-start tail movies), a collaborative factor head, and a direct last-turn semantic residual, averaged across three seeds.
+        \item \emph{Hybrid Dialogue-$k$NN CF (weight $0.22$):} Retrieves top-$120$ training dialogues via a $50/50$ blend of BM25 and dense \texttt{bge-large} FAISS similarity, aggregating target votes and surfacing the top-2 distinct training dialogue exemplars for Stage~6b grounding.
+        \item \emph{Closed-Form Item CF (weight $0.20$):} Combines symmetric $\mathrm{EASE}^R$ \cite{steck2019ease} ($\lambda=150$) and asymmetric Context$\to$Target Directed Ridge ($\lambda=50$): $\mathbf{W}_{\mathrm{cf}} = 0.45\,\mathbf{B}_{\mathrm{EASE}} + 0.55\,\mathbf{W}_{\mathrm{dir}}$.
+        \item \emph{2-Hop IDF-Weighted KG Creator Expansion (weight $0.10$):} Traverses shared directors, actors, and writers from seed movies in $\KG$.
+    \end{itemize}
+    \item \textbf{KG-Grounded Parametric Stream (\texttt{par}):} Maps Stage~1 parametric titles $P_0$ strictly onto valid KG nodes ($P_0 \cap \mathcal{V}$), eliminating OOC hallucinations ($0.0\%$ OOC) and assigning rank scores $1/(10+r)$.
+\end{enumerate}
+
+\subsection{Stage 3: Scale-Invariant QPP Dynamic WRRF Router}
+\label{sec:qpp}
+For each stream $s \in \{\texttt{sem}, \texttt{con}, \texttt{col}, \texttt{par}\}$, we compute four unsupervised post-retrieval QPP indicators over its top-$20$ scores: Normalized Query Commitment $\mathrm{NQC}_s = \min(2, \mathrm{std}(S_s)/(|\mathrm{mean}(S_s)|+\epsilon))$ \cite{shtok2012nqc}, top-10 relative gap $g_s = (s_1 - s_{10})/(|s_1|+\epsilon)$, normalized Shannon entropy $H_s \in [0, 1]$, and coverage $c_s = \min(1, |R_s|/50)$. Because structured KG satisfaction scores are step-valued, \texttt{con} employs scale-invariant \emph{KG selectivity}:
+\begin{equation}
+    \mathrm{Sel}_{\KG}(\mathcal{C}_{\mathrm{sym}}) = 1 - \frac{\log(1 + |\Match{\mathcal{C}_{\mathrm{sym}}}|)}{\log(1 + |\mathcal{V}|)} \in [0, 1],
+\end{equation}
+rewarding tighter symbolic slices. Sharpness aggregates $(0.45\min(1,\mathrm{NQC}_s) + 0.35 g_s + 0.20(1-H_s))$ for \texttt{sem}/\texttt{col}, $(0.70\,\mathrm{Sel}_{\KG} + 0.30\max(g_{\mathrm{con}},0.25))$ for \texttt{con}, and $(0.65 c_{\mathrm{par}} + 0.35 g_{\mathrm{par}})$ for \texttt{par}, scaled by $(0.5 + 0.5 c_s)$ into $\sigma_s(q) \in [0.1, 1.0]$. Zero-shot QPP weights combine base prior $\mathbf{b} = (0.12, 0.14, 0.44, 0.30)$, query-cue multipliers $\psi_s(q)$, and $\sigma_s(q)$:
+\begin{equation}
+    w^{\mathrm{qpp}}_s \propto \mathbb{I}[|R_s|>0] \cdot b_s \cdot \psi_s(q) \cdot \big(0.4 + 0.6\,\sigma_s(q)\big).
+\end{equation}
+Crucially, $\mathbb{I}[|R_s|>0]$ zeroes empty streams automatically (e.g., $w_{\mathrm{con}}=0$ on $43.0\%$ of ReDial turns lacking symbolic cues). We also evaluate \texttt{ARGOS-NS Calibrated}, fitting a 9-parameter L2-regularized softmax router strictly on a held-out dev slice with 3-fold CV shrinkage toward $\mathbf{w}^{\mathrm{qpp}}$. Streams are fused via WRRF ($k_s=25$ for \texttt{col}/\texttt{par}; $k_s=60$ for \texttt{sem}/\texttt{con}), applying a soft $0.45\times$ score discount (rather than hard banning) to previously mentioned non-disliked titles so follow-up turns preserve recall.
+
+\subsection{Stages 4--5: Tier-Gated Verification and Exact B\&B Relaxation}
+\label{sec:verify_relax}
+Unconditional hard filtering of casual single-attribute open-chat hints severely erodes Recall@50. We therefore gate Stage~4a using the \emph{Tier-Gate predicate}:
+\begin{equation}
+\label{eq:tiergate}
+\begin{aligned}
+    \mathsf{IsBinding}(\mathcal{C}_{\mathrm{sym}}) \iff\;& \text{force\_hard} \;\lor\; |\mathcal{C}_{\mathrm{sym}}| \ge 3 \\
+    &\lor\; (\mathcal{C}_{\mathrm{core}} \neq \emptyset) \\
+    &\lor\; \exists c \in \mathcal{C}_{\mathrm{sym}}:\, \mathrm{op}(c) \in \mathcal{O}_{\mathrm{bind}},
+\end{aligned}
+\end{equation}
+where $\mathcal{O}_{\mathrm{bind}}$ comprises \texttt{NOT\_IN}, \texttt{MAX\_MPAA}, \texttt{ALL}, and \texttt{HOP2\_COLLAB}. Whenever $\mathsf{IsBinding}$ holds, Stage~4a deterministically checks each of the $K_{\mathrm{pool}}$ candidates in $O(|\mathcal{C}_{\mathrm{sym}}| \cdot K_{\mathrm{pool}})$ set-membership operations (with automatic \texttt{director}$\leftrightarrow$\texttt{actor} fallback on \texttt{HOP2\_COLLAB} if primary lookup is empty). If $|V_{\mathrm{pass}}| < \tau$ solely because retrieval missed valid KG items, \emph{Symbolic Rescue} queries $\Match{\mathcal{C}_{\mathrm{sym}}}$ directly to prevent false-positive relaxation. Stage~4b optionally scores plot predicates $\mathcal{C}_{\mathrm{sem}}$ via sigmoid-calibrated \texttt{bge-reranker-v2-m3} with a soft floor preserving Top-50 depth inside $V_{\mathrm{pass}}$.
+
+When $|V_{\mathrm{pass}}| < \tau$ persists under binding constraints, Stage~5 invokes Algorithm~\ref{alg:bnb} (zero LLM calls, Corollary~\ref{cor:complexity}). Post-relaxation feasible items $F = \Match{\mathcal{C}(\mathbf{l}^*)} \setminus E_{\mathrm{excl}}$ are ranked immediately via cached WRRF stream ranks and IMDb quality priors without redundant retrieval.
+
+\begin{algorithm}[t]
+\caption{Exact Best-First B\&B KG Relaxation}
+\label{alg:bnb}
+\scriptsize
+\begin{algorithmic}[1]
+\Require Typed KG $\KG$, constraints $\mathcal{C}_{\mathrm{sym}}=(c_1,\dots,c_m)$, threshold $\tau$, cap $B_{\max}=5000$
+\Ensure Optimal relaxation $(\mathcal{C}^*, J^*, F, \text{status}, \Delta\mathcal{C})$
+\For{$j = 1$ \textbf{to} $m$}
+    \State Build monotone finite lattice $\mathcal{L}(c_j) = (c_j^{(0)},\dots,c_j^{(L_j)})$ \Comment{Def.~\ref{def:lattice}}
+    \State Precompute $S_{j,l} \gets \Match{c_j^{(l)}}$ for $l \in \{0,\dots,L_j\}$
+\EndFor
+\State $F_{\mathrm{core}} \gets \bigcap_{j: \pi_j = \texttt{CORE}} S_{j,0}$ \Comment{$\mathcal{V}$ if $\mathcal{C}_{\mathrm{core}} = \emptyset$}
+\If{$|F_{\mathrm{core}}| < \tau$}
+    \State \Return $(\mathcal{C}_{\mathrm{sym}}, +\infty, F_{\mathrm{core}}, \texttt{infeasible\_core}, \emptyset)$ \Comment{Thm~\ref{thm:core}}
+\EndIf
+\State $F_0 \gets \bigcap_{j=1}^m S_{j,0}$
+\If{$|F_0| \ge \tau$}
+    \Return $(\mathcal{C}_{\mathrm{sym}}, 0.0, F_0, \texttt{already\_satisfied}, \emptyset)$
+\EndIf
+\State $\mathcal{R} \gets \{j : L_j > 0\}$; $H \gets \{(0.0, 0, \mathbf{0})\}$; $\mathrm{Vis} \gets \{\mathbf{0}\}$; $e \gets 0$
+\While{$H \neq \emptyset$ \textbf{and} $e < B_{\max}$}
+    \State $(J, n_{\mathrm{edit}}, \mathbf{l}) \gets \textsc{PopMin}(H)$; $e \gets e + 1$
+    \If{$\mathbf{l} \neq \mathbf{0}$}
+        \State $F \gets \bigcap_{j=1}^m S_{j, l_j}$ \Comment{Smallest-first, early exit $< \tau$}
+        \If{$|F| \ge \tau$}
+            \State \Return $(\mathcal{C}(\mathbf{l}), J, F, \texttt{relaxed\_optimal}, \{(c_j \to c_j^{(l_j)})\}_{l_j > 0})$
+        \EndIf
+    \EndIf
+    \ForAll{$j \in \mathcal{R}$ with $l_j + 1 \le L_j$}
+        \State $\mathbf{l}' \gets \mathbf{l} + \mathbf{e}_j$
+        \If{$\mathbf{l}' \notin \mathrm{Vis}$}
+            \State $\mathrm{Vis} \gets \mathrm{Vis} \cup \{\mathbf{l}'\}$
+            \State $J' \gets \sum_{i \in \mathcal{R}} \alpha(\pi_i)\,\delta(c_i, c_i^{(l'_i)})$
+            \State $\textsc{Push}(H, (J', \|\mathbf{l}'\|_0, \mathbf{l}'))$
+        \EndIf
+    \EndFor
+\EndWhile
+\State \Return $(\mathcal{C}(\mathbf{l}^{\max}), J(\mathbf{l}^{\max}), F_{\mathrm{core}}, \texttt{budget\_exhausted}, \Delta_{\max})$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Stage 6: Chained Cross-Encoder and Constrained Generative Refinement (\parplus{})}
+\label{sec:stage6}
+Listwise LLM reranking over 60 verbose item descriptions incurs steep token costs and lost-in-the-middle positional decay \cite{liu2024lost}. \argos{} replaces listwise reranking with a faster, higher-recall two-substage refinement:
+\begin{enumerate}[leftmargin=*,nosep]
+    \item \textbf{Stage 6a (BF16 Cross-Encoder):} Flat-batched \texttt{BAAI/bge-reranker-v2-m3} \cite{chen2024m3embedding} in BF16 scores up to $120$ verified candidates and blends retrieval and cross-encoder ranks via $0.72/(12 + r_{\mathrm{ret}}) + 0.28/(12 + r_{\mathrm{ce}})$, strictly preserving depth for Recall@50.
+    \item \textbf{Stage 6b (Constraint-Grounded \parplus{}):} Conditioned on the dialogue, Top-15 Stage-6a collaborative hints, Top-2 training exemplars from Dialogue-$k$NN, and effective constraints $\mathcal{C}^*$, a single concise LLM call generates $k_{\mathrm{gen}}$ ordered movie titles ($k_{\mathrm{gen}}=50$ for CRS $K=50$; adaptive $k_{\mathrm{gen}}=15$ when $K \le 15$). Every generated title is resolved strictly onto $\mathcal{V}$ and projected onto the exact feasible set $F = \Match{\mathcal{C}^*} \setminus E_{\mathrm{excl}}$ (enforcing Theorem~\ref{thm:core}), then fused via sharp RRF:
+    \begin{align}
+        s_{\mathrm{final}}(m) &= \left(\frac{0.62}{12 + r_{6a}(m)} + \frac{0.38}{10 + r_{\mathrm{par+}}(m)}\right) \nonumber \\
+        &\quad \times 0.45^{\mathbb{I}[m \in E_{\mathrm{seen}}]}.
+    \end{align}
+\end{enumerate}
+For sub-second latency SLAs, our \texttt{Stage-1 Only} mode omits Stage~6b completely, running on just \emph{one} LLM call per turn.
+
+% =========================================================================
+% SECTION 5: EXPERIMENTAL SETUP & CRS-HARDCONST BENCHMARK
+% =========================================================================
+\section{Experimental Setup and the \hardconst{} Benchmark}
+\label{sec:setup}
+
+\subsection{Standard CRS Corpora and Zero-Leakage Protocol}
+We evaluate on the complete official test splits of two standard CRS benchmarks:
+\begin{itemize}[leftmargin=*,nosep]
+    \item \textbf{ReDial} \cite{li2018redial}: $36{,}215$ training turns and $4{,}623$ test turns over a $6{,}924$-movie KG ($27$ genres, $3{,}497$ directors, $8{,}550$ actors, $42$ studios, years 1902--2019, IMDb 1.3--9.5), with $4{,}397$ ($95.1\%$) non-repeated targets and $1{,}018$ ($22.0\%$) long-tail targets.
+    \item \textbf{INSPIRED} \cite{hayati2020inspired}: $2{,}204$ training turns and $267$ test turns over a sparser $16{,}684$-movie KG ($25$ genres, $9{,}400$ directors, $30{,}990$ actors, $2{,}998$ studios, years 1903--2022, IMDb 1.4--9.3), with $233$ ($87.3\%$) non-repeated targets and $49$ ($18.4\%$) long-tail targets.
+\end{itemize}
+All collaborative models (\mvsb{}, $\mathrm{EASE}^R$, Directed Ridge, Dialogue-$k$NN) fit \emph{exclusively on the training split} with zero dev/test leakage. We evaluate all 17 pipeline presets on 100\% of INSPIRED ($n=267$) and a deterministic stratified $n=500$ ReDial subset ($\text{seed}=42$), while validating all headline models (\argos{}, \texttt{Stage-1 Only}, \texttt{No-Verifier}, \texttt{Zero-Shot}) on \textbf{100\% of ReDial ($n=4{,}623$)}. All headline claims anchor on full $n=4{,}623$; we note transparent finite-sample variance between the $n=500$ subset ($0.3100$, CI $[0.270,0.350]$) and full $n=4{,}623$ ($0.2823$, CI $[0.270,0.295]$, overlapping 95\% CIs).
+
+\subsection{The \hardconst{} Reliability Benchmark}
+Because open-chat CRS corpora rarely test complex logical conflicts, we programmatically construct \hardconst{} over the real $16{,}684$-movie INSPIRED KG so every instance carries verified symbolic ground truth ($\Match{\mathcal{C}}$, $\Match{\mathcal{C}_{\mathrm{core}}}$, and exact optimal cost $J(\mathbf{l}^*)$):
+\begin{itemize}[leftmargin=*,nosep]
+    \item \textbf{Single-Turn Stress Suite ($n=500$, 6 categories):} \textbf{C1 Conjunctive} ($100$, satisfiable multi-attribute \texttt{AND}); \textbf{C2 Exclusion \& Safety} ($90$, satisfiable with \texttt{NOT\_IN} and \texttt{MAX\_MPAA}); \textbf{C3 Multi-Hop Relational} ($80$, satisfiable 2-hop \texttt{HOP2\_COLLAB}); \textbf{C4 Over-Constrained Soft} ($100$, unsatisfiable $|\Match{\mathcal{C}}|<\tau$ but core-feasible via numeric/soft conflicts); \textbf{C5 Entity Conflict} ($80$, core-feasible creator/country/studio conflicts); and \textbf{C6 Core-Infeasible} ($50$, $|\Match{\mathcal{C}_{\mathrm{core}}}|<\tau$). Every baseline is evaluated under both \textbf{Gold Specification} (isolating verification/relaxation soundness) and \textbf{Natural-Language E2E} (full NL-to-DSL + verification + relaxation).
+    \item \textbf{Multi-Turn State-Tracking Suite ($n=50$, 3--4 turns each):} Four dialogue patterns directly comparable to \textsc{MACS} \cite{huang2026macs}: \emph{accumulation} ($15$), \emph{scalar overwrite} ($15$), \emph{exclusion reversal} ($10$), and \emph{over-constrained recovery} ($10$).
+\end{itemize}
+
+\subsection{Open-Weight Models, Controlled Baselines, and Statistical Protocol}
+All runs execute 100\% locally on a single NVIDIA A100-SXM4-80GB GPU via \texttt{vLLM} \cite{kwon2023vllm} with greedy decoding ($\text{temperature}=0.0$, $\text{seed}=42$, pinned prompt hash \texttt{79974c357d550e0e}). Our primary backbone is \texttt{Qwen/Qwen2.5-32B-Instruct-AWQ} \cite{qwen2024qwen25,lin2024awq} (\texttt{awq\_marlin}), paired with \texttt{bge-large-en-v1.5} and BF16 \texttt{bge-reranker-v2-m3}. For multi-scale evaluation, we run identical pipelines on BF16 \texttt{Qwen2.5-14B-Instruct} and \texttt{Qwen2.5-7B-Instruct}.
+
+Under identical KG, splits, embeddings, and 32B backbone, we compare \argos{} against five controlled baselines and ten leave-one-out ablations: (1) \textbf{Zero-Shot LLM}; (2) \textbf{Static-Hybrid (32B)} (fixed $(0.40, 0.35, 0.25)$ three-stream WRRF + listwise LLM reranking without verification/relaxation); (3) \textbf{Best-of-3 Matched Compute} (3-sample self-consistency over Static-Hybrid, exceeding \argos{}'s token budget by $3.5\times$); (4) \textbf{ARGOS-v1 (Pure-LLM)} (uncalibrated LLM-guessed weights + LLM critic + LLM query relaxation); and (5) \textbf{MACS-Style} (fixed three-stream retrieval + hard-all symbolic filtering + static sequential dropping \cite{huang2026macs}). Downstream ablations shared frozen Stage~1 profile JSON outputs for zero-variance paired comparison; all reported end-to-end latencies, tokens, and LLM calls add back the exact measured cold Stage~1 cost ($465.7$\,ms / $1{,}928$ tokens on ReDial; $539.9$\,ms / $2{,}081$ tokens on INSPIRED).
+
+We report Recall@$\{1,5,10,50\}$, NDCG@10, MRR@10, Non-Repeated Recall@10, Long-Tail Recall@10, and OOC Rate for CRS; and Sat-CSR, CPR, ZRR, Mean Relaxation Cost $J(\mathcal{C}^*)$, Optimality Gap ($J - J^*$), Infeas-OK, and Relaxation Latency for \hardconst{}. Every headline metric reports a $10{,}000$-resample percentile bootstrap $95\%$ CI, and paired comparisons use exact binomial McNemar's tests (binary) or two-sided Wilcoxon signed-rank tests (continuous) with conservative Bonferroni correction ($p_{\mathrm{bonf}} < 0.05 / 0.01$).
+
+% =========================================================================
+% SECTION 6: EXPERIMENTAL RESULTS & DEEP ANALYSIS
+% =========================================================================
+\section{Experimental Results and Analysis}
+\label{sec:results}
+
+\subsection{Open-Chat CRS Performance (Full ReDial and INSPIRED)}
+\label{sec:res_crs}
+
+\begin{table*}[t]
+\centering
+\caption{Open-chat CRS performance on Full ReDial ($n=4{,}623$), ReDial Deep Matrix ($n=500$), and Full INSPIRED ($n=267$). Panel~A lists published literature reference metrics across heterogeneous backbones/training; Panels~B--D report strictly controlled 100\% local open-weight evaluations (\texttt{Qwen2.5-32B-Instruct-AWQ}, zero leakage). $^{**}$ indicates \argos{} significantly outperforms the baseline at $p_{\mathrm{bonf}}<0.01$ (paired McNemar/Wilcoxon). Brackets show $10{,}000$-resample 95\% bootstrap CIs on Recall@10.}
+\label{tab:main_crs}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccccccccc@{}}
+\toprule
+\textbf{Method} & \textbf{R@1} & \textbf{R@5} & \textbf{R@10 [95\% CI]} & \textbf{R@50} & \textbf{NDCG@10} & \textbf{MRR@10} & \textbf{NonRep@10} & \textbf{Tail@10} & \textbf{OOC} \\
+\midrule
+\multicolumn{10}{@{}l}{\textit{\textbf{Panel A: Full ReDial Test Set ($n=4{,}623$) — Published Literature Reference (Diverse Backbones / Training)}}} \\
+KBRD \cite{chen2019kbrd} (EMNLP'19, Trained) & 0.0330 & -- & 0.1750 & 0.3430 & -- & -- & -- & -- & -- \\
+KGSF \cite{zhou2020kgsf} (KDD'20, Trained) & 0.0350 & -- & 0.1770 & 0.3620 & -- & -- & -- & -- & -- \\
+UniCRS \cite{wang2022unicrs} (KDD'22, Trained) & 0.0510 & -- & 0.2240 & 0.4280 & -- & -- & -- & -- & -- \\
+DCRS \cite{dao2024dcrs} (SIGIR'24, Trained) & 0.0760 & -- & 0.2530 & 0.4390 & -- & -- & -- & -- & -- \\
+G-CRS \cite{qiu2025gcrs} (PAKDD'25, LLM-Free) & -- & -- & 0.2440 & 0.4260 & -- & 0.0990 & -- & -- & -- \\
+CARE \cite{li2026care} (ECIR'26, Ext.\ SeqRec+LLM) & -- & 0.1940 & 0.2480 & -- & 0.1660 & 0.1400 & -- & -- & -- \\
+HARPO \cite{raj2026harpo} (2026, 4-Stage SFT+RL) & 0.0910 & -- & 0.2980 & 0.5020 & 0.2120 & -- & -- & -- & -- \\
+GRACE \cite{phan2025grace} (SOICT'25, Gemini-2.0 API) & 0.0621 & 0.1510 & 0.3020 & 0.5269 & -- & -- & -- & -- & 0.0000 \\
+\midrule
+\multicolumn{10}{@{}l}{\textit{\textbf{Panel B: Full ReDial Test Set ($n=4{,}623$) — Controlled Open-Weight Evaluation (\texttt{Qwen2.5-32B-AWQ}, 0\% Leakage)}}} \\
+Zero-Shot LLM (32B)$^{**}$ & 0.0249 & 0.1240 & 0.1943 [0.183, 0.206] & 0.2840 & 0.0968 & 0.0672 & 0.1785 & 0.0825 & 0.0659 \\
+\argos{} (Stage-1 Only, 1 Call) & 0.0619 & 0.1964 & 0.2821 [0.269, 0.295] & 0.4938 & 0.1578 & 0.1198 & 0.2681 & 0.0786 & \textbf{0.0000} \\
+\textbf{\argos{} (Ours, Tier-Gated)} & \textbf{0.0655} & \textbf{0.1996} & \textbf{0.2823} [0.270, 0.295] & \textbf{0.4869} & \textbf{0.1603} & \textbf{0.1230} & \textbf{0.2727} & \textbf{0.0874} & \textbf{0.0000} \\
+\textit{\argos{} (No-Verifier Ceiling)} & \textit{0.0677} & \textit{0.2038} & \textit{0.2894} [0.276, 0.303] & \textit{0.5094} & \textit{0.1642} & \textit{0.1259} & \textit{0.2795} & \textit{0.0845} & \textit{0.0000} \\
+\midrule
+\multicolumn{10}{@{}l}{\textit{\textbf{Panel C: ReDial Controlled Deep Matrix ($n=500$, \texttt{Qwen2.5-32B-AWQ})}}} \\
+Zero-Shot LLM (32B)$^{**}$ & 0.0340 & 0.1600 & 0.2180 [0.182, 0.254] & 0.2960 & 0.1154 & 0.0837 & 0.2004 & 0.0459 & 0.0592 \\
+Static-Hybrid (32B)$^{**}$ & 0.0560 & 0.1480 & 0.2180 [0.184, 0.254] & 0.3840 & 0.1246 & 0.0964 & 0.2089 & 0.0734 & \textbf{0.0000} \\
+Best-of-3 Matched Compute$^{**}$ & 0.0540 & 0.1540 & 0.2140 [0.180, 0.250] & 0.3860 & 0.1217 & 0.0937 & 0.2025 & 0.0734 & \textbf{0.0000} \\
+ARGOS-v1 (Pure-LLM Critic)$^{**}$ & 0.0460 & 0.1360 & 0.1880 [0.156, 0.222] & 0.2940 & 0.1083 & 0.0838 & 0.1772 & 0.0642 & \textbf{0.0000} \\
+MACS-Style (Static Drop)$^{**}$ & 0.0500 & 0.1520 & 0.2200 [0.184, 0.256] & 0.3820 & 0.1239 & 0.0946 & 0.2067 & \textbf{0.0917} & \textbf{0.0000} \\
+\argos{} (Stage-1 Only, 1 Call) & 0.0620 & 0.2020 & 0.3020 [0.264, 0.342] & \textbf{0.5040} & 0.1634 & 0.1213 & 0.2911 & 0.0642 & \textbf{0.0000} \\
+\textbf{\argos{} (Ours, Zero-Shot QPP)} & \textbf{0.0740} & \textbf{0.2220} & \textbf{0.3100} [0.270, 0.350] & 0.4940 & \textbf{0.1731} & \textbf{0.1315} & \textbf{0.3038} & 0.0734 & \textbf{0.0000} \\
+\textbf{\argos{} (Calibrated QPP)} & \textbf{0.0740} & \textbf{0.2220} & \textbf{0.3100} [0.270, 0.350] & 0.4960 & \textbf{0.1731} & \textbf{0.1315} & \textbf{0.3038} & 0.0734 & \textbf{0.0000} \\
+\midrule
+\multicolumn{10}{@{}l}{\textit{\textbf{Panel D: Full INSPIRED Test Set ($n=267$) — Controlled Open-Weight Evaluation (\texttt{Qwen2.5-32B-AWQ})}}} \\
+Zero-Shot LLM (32B)$^{**}$ & 0.0374 & 0.1236 & 0.1461 [0.105, 0.191] & 0.2172 & 0.0879 & 0.0695 & 0.1116 & 0.1633 & 0.2930 \\
+Static-Hybrid (32B)$^{**}$ & 0.0225 & 0.0562 & 0.0824 [0.052, 0.116] & 0.2172 & 0.0482 & 0.0378 & 0.0644 & 0.0408 & \textbf{0.0000} \\
+Best-of-3 Matched Compute$^{**}$ & 0.0225 & 0.0637 & 0.1161 [0.079, 0.154] & 0.2210 & 0.0583 & 0.0414 & 0.0858 & 0.1020 & \textbf{0.0000} \\
+ARGOS-v1 (Pure-LLM Critic)$^{**}$ & 0.0300 & 0.0674 & 0.1011 [0.067, 0.139] & 0.1348 & 0.0614 & 0.0493 & 0.0815 & 0.1020 & \textbf{0.0000} \\
+MACS-Style (Static Drop)$^{**}$ & 0.0187 & 0.0562 & 0.0974 [0.064, 0.135] & 0.1798 & 0.0517 & 0.0380 & 0.0601 & 0.0816 & \textbf{0.0000} \\
+\argos{} (Stage-1 Only, 1 Call) & \textbf{0.0712} & \textbf{0.1723} & 0.2247 [0.176, 0.277] & 0.4045 & \textbf{0.1412} & \textbf{0.1154} & 0.1974 & 0.0816 & \textbf{0.0000} \\
+\textbf{\argos{} (Ours, Zero-Shot QPP)} & 0.0637 & 0.1685 & \textbf{0.2397} [0.191, 0.292] & 0.4007 & 0.1372 & 0.1061 & \textbf{0.2189} & 0.1633 & \textbf{0.0000} \\
+\textbf{\argos{} (Calibrated QPP)} & 0.0637 & 0.1610 & 0.2360 [0.187, 0.288] & \textbf{0.4120} & 0.1386 & 0.1089 & 0.2060 & \textbf{0.1837} & \textbf{0.0000} \\
+\textit{\argos{} (No-Verifier Ceiling)} & \textit{0.0599} & \textit{0.1835} & \textit{0.2697} [0.217, 0.326] & \textit{0.4494} & \textit{0.1469} & \textit{0.1097} & \textit{0.2446} & \textit{0.1633} & \textit{0.0000} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+Table~\ref{tab:main_crs} summarizes open-chat CRS performance across all three suites:
+\begin{enumerate}[leftmargin=*,nosep]
+    \item \textbf{Dominance Over Controlled Open-Weight Baselines:} On full ReDial ($n=4{,}623$), \argos{} achieves $0.2823$ R@10 ($95\%$ CI $[0.2695, 0.2953]$) and $0.4869$ R@50 ($[0.4724, 0.5012]$)—outperforming \texttt{Zero-Shot 32B} by $+8.80$ points R@10 ($+45.3\%$ relative), $+20.29$ points R@50 ($+71.4\%$), and $+83.0\%$ MRR@10 ($0.1230$ vs.\ $0.0672$, all $p_{\mathrm{bonf}}<10^{-6}$) with $0.0\%$ OOC hallucinations (vs.\ $6.59\%$). On ReDial $n=500$ and full INSPIRED ($n=267$), \argos{} outperforms \texttt{Static-Hybrid}, \texttt{Best-of-3}, \texttt{MACS-Style}, and \texttt{ARGOS-v1} by $+9.0$ to $+15.7$ points R@10 (all $p_{\mathrm{bonf}} \le 7.9\times 10^{-5}$). Tripling test-time LLM compute on \texttt{Static-Hybrid} (\texttt{Best-of-3}) fails to close the gap ($0.2140$ ReDial, $0.1161$ INSPIRED), confirming algorithmic rather than compute-driven gains.
+    \item \textbf{Competitive Standing Against Published SOTA:} With zero LLM fine-tuning on a local 4-bit 32B model, \argos{} on full ReDial surpasses published \textsc{G-CRS} ($0.244$ R@10, $0.426$ R@50, $0.099$ MRR@10), \textsc{CARE} ($0.248$ R@10), and fine-tuned \textsc{UniCRS}/\textsc{DCRS} ($0.224$--$0.253$ R@10), approaching 4-stage RL-trained \textsc{HARPO} ($0.298$ R@10, $0.502$ R@50)—while our unconstrained \texttt{No-Verifier} variant exceeds \textsc{HARPO} on R@50 ($0.5094$). Relative to preliminary proprietary \textsc{GRACE} (Gemini 2.0 Flash), \argos{} raises top-of-list precision on ReDial (R@1 $0.0655$ vs.\ $0.0621$; R@5 $0.1996$ vs.\ $0.1510$) while adding formal reliability guarantees and 100\% local reproducibility.
+    \item \textbf{Stage-6 \parplus{} Synergy and Long-Tail Lift:} Across all $4{,}623$ ReDial turns, adding Stage~6b \parplus{} over \texttt{Stage-1 Only} achieves a statistically significant NDCG@10 gain ($0.1603$ vs.\ $0.1578$, $p_{\mathrm{bonf}}=0.0044$) and raises Long-Tail Recall@10 by $+11.2\%$ relative ($0.0874$ vs.\ $0.0786$). On sparse INSPIRED, \parplus{} doubles Long-Tail Recall@10 ($0.1633$ / $0.1837$ calibrated vs.\ $0.0816$) and improves Non-Repeated R@10 ($0.2189$ vs.\ $0.1974$).
+    \item \textbf{Tier-Gated Preservation of Open-Chat Ceiling:} Across full ReDial, Tier-Gated \argos{} retains $97.5\%$ of the unconstrained \texttt{No-Verifier} R@10 ($0.2823$ vs.\ $0.2894$) and surpasses \texttt{No-Verifier} on Long-Tail R@10 ($0.0874$ vs.\ $0.0845$).
+\end{enumerate}
+
+\subsection{Constraint Reliability, Exact Relaxation, and Multi-Turn Fidelity}
+\label{sec:res_hardconst}
+
+\begin{table*}[t]
+\centering
+\caption{Reliability, relaxation optimality, and multi-turn state tracking on \hardconst{} Gold ($n=500$), Natural-Language E2E ($n=500$), and Multi-Turn ($n=50$) under \texttt{Qwen2.5-32B-AWQ}. $^{**}$ denotes significant improvement of \argos{} over baseline at $p_{\mathrm{bonf}}<0.01$ (paired McNemar/Wilcoxon).}
+\label{tab:hardconst}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccccccccc@{}}
+\toprule
+\textbf{Method} & \textbf{Sat-CSR} & \textbf{CPR} & \textbf{ZRR} & \textbf{Relax Cost $\downarrow$} & \textbf{Opt.\ Gap $\downarrow$} & \textbf{Infeas-OK} & \textbf{Rel.\ Lat.\ $\downarrow$} & \textbf{States} & \textbf{MT Macro} \\
+ & (C1--C3) & (All) & (C4--C5) & (C4--C5) & (C4--C5) & (C6) & (ms) & (mean) & \textbf{Pass (50)} \\
+\midrule
+\multicolumn{10}{@{}l}{\textit{\textbf{Panel A: \hardconst{} Gold Specification ($n=500$) + Multi-Turn State Tracking ($n=50$)}}} \\
+Static-Hybrid (32B)$^{**}$ & 0.5000 & 0.4700 & 0.7722 & N/A & N/A & 0.0000 & -- & 0.0 & 0.3200 \\
+ARGOS-v1 (Pure-LLM)$^{**}$ & 0.6926 & 0.6240 & 0.8722 & N/A & N/A & 0.1000 & 174.07 & 0.0 & 0.5400 \\
+MACS-Style (Static Drop) & \textbf{1.0000} & \textbf{1.0000} & \textbf{1.0000} & 2.2517$^{**}$ & 1.3902$^{**}$ & \textbf{1.0000} & \textbf{1.07} & 3.8 & \textbf{1.0000} \\
+\argos{} (Stage-1 Only) & \textbf{1.0000} & \textbf{1.0000} & \textbf{1.0000} & \textbf{0.8615} & \textbf{0.0000} & \textbf{1.0000} & 7.95 & 54.8 & \textbf{1.0000} \\
+\textbf{\argos{} (Ours)} & \textbf{1.0000} & \textbf{1.0000} & \textbf{1.0000} & \textbf{0.8615} & \textbf{0.0000} & \textbf{1.0000} & 7.98 & 54.8 & \textbf{1.0000} \\
+\midrule
+\multicolumn{10}{@{}l}{\textit{\textbf{Panel B: \hardconst{} Natural-Language End-to-End ($n=500$, Stage-1 Parsed DSL)}}} \\
+Static-Hybrid (32B)$^{**}$ & 0.4911 & 0.3860 & 0.6944 & N/A & N/A & 0.0000 & -- & 0.0 & -- \\
+ARGOS-v1 (Pure-LLM)$^{**}$ & 0.6858 & 0.5760 & 0.7889 & N/A & N/A & 0.2400 & 175.06 & 0.0 & -- \\
+MACS-Style (Static Drop) & 0.9432 & 0.8080$^{**}$ & 0.7389 & 2.4850$^{**}$ & 1.5750$^{**}$ & \textbf{0.8000} & \textbf{0.96} & 3.9 & -- \\
+\argos{} (Stage-1 Only) & 0.9395 & 0.8620 & 0.7833 & \textbf{0.9407} & \textbf{0.0450} & \textbf{0.8000} & 8.39 & 60.0 & -- \\
+\textbf{\argos{} (Ours)} & \textbf{0.9454} & \textbf{0.8660} & \textbf{0.7889} & \textbf{0.9407} & \textbf{0.0450} & \textbf{0.8000} & 8.39 & 60.0 & -- \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.92\textwidth]{figures/fig1_pareto_frontier.pdf}
+    \caption{Reliability--Recall Pareto frontier plotting \hardconst{} E2E Sat-CSR against open-chat recall on (a) sparse INSPIRED ($n=267$, R@50) and (b) dense ReDial ($n=500$, R@10). Tier-Gated \argos{} rescues $+6.7$ points R@50 on INSPIRED ($p_{\mathrm{bonf}}=7.3\times 10^{-4}$) and $+2.0$ points R@10 on ReDial over \texttt{Hard-All} filtering while preserving maximum constraint compliance.}
+    \label{fig:pareto}
+\end{figure*}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.92\textwidth]{figures/fig2_hardconst_category_cost.pdf}
+    \caption{(a) Category-level \hardconst{} E2E breakdown (C1--C3: Full-CSR; C4--C5: ZRR; C6: Infeas-OK). (b) Mean relaxation cost $J(\mathcal{C}^*)$ and optimality gap across Gold and E2E regimes: Exact B\&B slashes preference-violation cost by $-61.7\%$ (Gold) and $-62.1\%$ (E2E) relative to static sequential dropping (\textsc{MACS}).}
+    \label{fig:hardconst}
+\end{figure*}
+
+Table~\ref{tab:hardconst} and Figures~\ref{fig:pareto}--\ref{fig:hardconst} empirically validate Theorems~1 and~2:
+\begin{itemize}[leftmargin=*,nosep]
+    \item \textbf{Exact Gold Verification and Optimality:} Under Gold specifications ($n=500$), \argos{} achieves $1.0000$ on Sat-CSR, CPR, ZRR, and Infeas-OK with \textbf{exact $0.0000$ Optimality Gap} across all $180$ over-constrained queries—expanding a mean of $54.8$ states (median $38$, P95 $149$, max $172 \ll 5{,}000$) in $7.98$\,ms (P95 $10.87$\,ms). Relative to \textsc{MACS-Style}, \argos{} cuts relaxation cost by \textbf{$-61.7\%$} ($0.8615$ vs.\ $2.2517$, $p_{\mathrm{bonf}}<10^{-6}$). Pure-LLM \texttt{ARGOS-v1} degrades severely ($0.6926$ Sat-CSR, $0.6240$ CPR, $0.1000$ Infeas-OK) while taking $174.07$\,ms ($21.8\times$ slower).
+    \item \textbf{Natural-Language End-to-End Reliability:} Parsing raw user utterances ($n=500$), \argos{} achieves $0.9454$ Sat-CSR ($1.0000$ C1, $0.9222$ C2, $0.9033$ C3), $0.8660$ CPR ($+5.80$ points over \textsc{MACS-Style}, McNemar $p_{\mathrm{bonf}}=10^{-6}$), $0.7889$ ZRR ($+5.00$ points over \textsc{MACS}), and $0.8000$ Infeas-OK. Across $129$ shared recovered relaxable queries, \argos{} reduces relaxation cost by \textbf{$-62.1\%$} ($0.9407$ vs.\ $2.4850$, paired $\Delta=-1.4988$, $p_{\mathrm{bonf}}<10^{-6}$) with a $35\times$ smaller Optimality Gap ($0.0450$ vs.\ $1.5750$) in $8.39$\,ms.
+    \item \textbf{Multi-Turn State Fidelity:} Across all $50$ multi-turn scenarios, \argos{} attains $100.0\%$ Macro Pass and $100.0\%$ Core Preservation across \emph{accumulation} ($15/15$), \emph{overwrite} ($15/15$), \emph{exclusion reversal} ($10/10$), and \emph{over-constrained recovery} ($10/10$), versus $54.0\%$ for \texttt{ARGOS-v1} and $32.0\%$ for \texttt{Static-Hybrid} ($6.7\%$ on overwrite).
+    \item \textbf{Reliability--Recall Pareto Frontier:} Figure~\ref{fig:pareto} demonstrates why Tier-Gating is vital: \texttt{Hard-All} collapses INSPIRED R@50 from $0.4494$ (\texttt{No-Verifier}) down to $0.3333$, whereas Tier-Gated \argos{} rescues $+6.74$ points R@50 ($0.4007$, $p_{\mathrm{bonf}}=7.3\times 10^{-4}$; calibrated $0.4120$) at identical $94.54\%$ E2E compliance. On ReDial $n=500$, Tier-Gated \argos{} ($0.3100$ R@10) even beats \texttt{No-Verifier} ($0.2980$).
+\end{itemize}
+
+\subsection{Leave-One-Out Ablation Study and Empirical Proof of Proposition~3}
+\label{sec:ablations}
+
+\begin{table*}[t]
+\centering
+\caption{Controlled leave-one-out ablation study modifying exactly one component relative to full \argos{} (\texttt{Qwen2.5-32B-AWQ}). End-to-end latencies include measured cold Stage~1 profiling cost. $^{**}$/$^*$ denote significant drop vs.\ \argos{} at $p_{\mathrm{bonf}}<0.01 / 0.05$.}
+\label{tab:ablations}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccccccccccc@{}}
+\toprule
+ & \multicolumn{5}{c}{\textbf{ReDial Deep Matrix ($n=500$)}} & \multicolumn{5}{c}{\textbf{Full INSPIRED ($n=267$)}} & \textbf{True E2E} \\
+\cmidrule(lr){2-6}\cmidrule(lr){7-11}
+\textbf{Variant} & \textbf{R@1} & \textbf{R@10} & \textbf{R@50} & \textbf{NDCG@10} & \textbf{Tail@10} & \textbf{R@1} & \textbf{R@10} & \textbf{R@50} & \textbf{NDCG@10} & \textbf{Tail@10} & \textbf{Lat.\ (s)} \\
+\midrule
+\textbf{\argos{} (Full)} & 0.0740 & \textbf{0.3100} & 0.4940 & 0.1731 & 0.0734 & 0.0637 & 0.2397 & 0.4007 & 0.1372 & 0.1633 & 1.55 / 1.69 \\
+\argos{} (Calibrated QPP) & 0.0740 & \textbf{0.3100} & 0.4960 & 0.1731 & 0.0734 & 0.0637 & 0.2360 & \textbf{0.4120} & 0.1386 & \textbf{0.1837} & 1.54 / 1.68 \\
+\midrule
+LLM-Guessed Weights (TraceBound) & 0.0600 & 0.2480$^{**}$ & 0.4560 & 0.1422$^{**}$ & 0.0459 & 0.0599 & 0.2023 & 0.3371$^*$ & 0.1177 & 0.1225 & 1.53 / 1.68 \\
+Fixed Static WRRF (3-Stream) & 0.0680 & 0.2820 & 0.4840 & 0.1603 & 0.0642 & 0.0599 & 0.2210 & 0.3558 & 0.1265 & 0.1225 & 1.53 / 1.66 \\
+Listwise Rerank (vs.\ \parplus{}) & 0.0760 & 0.2800 & 0.5020 & 0.1593 & 0.0734 & 0.0637 & 0.2060 & 0.4045 & 0.1270 & 0.1225 & 2.40 / 2.64 \\
+Hard-All Verifier (w/o Tier-Gate) & 0.0760 & 0.2900 & 0.4700 & 0.1681 & 0.0826 & 0.0487 & 0.2210 & 0.3333$^{**}$ & 0.1262 & \textbf{0.1837} & 1.52 / 1.61 \\
+w/o \mvsb{} + $\mathrm{EASE}^R$ & 0.0640 & 0.2900 & 0.4740 & 0.1622 & 0.0734 & 0.0637 & 0.2060 & 0.3970 & 0.1246 & 0.1429 & 1.54 / 1.66 \\
+w/o Dialogue-$k$NN CF & 0.0700 & 0.3000 & 0.4840 & 0.1689 & 0.0642 & 0.0562 & 0.2172 & 0.3895 & 0.1278 & \textbf{0.1837} & 1.42 / 1.60 \\
+w/o Parametric Stream (\texttt{par}) & 0.0700 & 0.2980 & 0.4980 & 0.1669 & 0.0642 & 0.0599 & \textbf{0.2434} & 0.3858 & 0.1398 & 0.0408 & 1.55 / 1.66 \\
+Stage-1 Only (w/o \parplus{}, 1 Call) & 0.0620 & 0.3020 & \textbf{0.5040} & 0.1634 & 0.0642 & \textbf{0.0712} & 0.2247 & 0.4045 & \textbf{0.1412} & 0.0816 & \textbf{0.90 / 1.00} \\
+w/o Signal Hints in \parplus{} & \textbf{0.0880} & 0.3060 & 0.5000 & \textbf{0.1808} & \textbf{0.1009} & 0.0562 & 0.2210 & 0.3895 & 0.1303 & 0.1429 & 1.35 / 1.48 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.92\textwidth]{figures/fig3_ablation_delta.pdf}
+    \caption{Leave-one-out ablation impact ($\Delta$ Recall@10 and $\Delta$ Recall@50 relative to full \argos{}) across ReDial ($n=500$) and INSPIRED ($n=267$). Uncalibrated LLM-guessed weights induce the sharpest ranking collapse, empirically validating Proposition~3 and \textsc{TraceBound} \cite{purkayastha2026tracebound}.}
+    \label{fig:ablation}
+\end{figure*}
+
+Table~\ref{tab:ablations} and Figure~\ref{fig:ablation} isolate each architectural contribution:
+\begin{enumerate}[leftmargin=*,nosep]
+    \item \textbf{Empirical Proof of Proposition~3 (\textsc{TraceBound} Collapse):} Replacing QPP Dynamic WRRF with uncalibrated LLM-guessed weights causes the sharpest drop across all ablations: $-6.2$ points R@10 ($p_{\mathrm{bonf}}=9.1\times 10^{-4}$) and $-3.1$ points NDCG@10 ($p_{\mathrm{bonf}}=0.0033$) on ReDial, and $-3.7$ points R@10 / $-6.4$ points R@50 ($p_{\mathrm{bonf}}=0.020$) on INSPIRED—performing significantly worse than even the legacy 3-stream \texttt{Fixed Static WRRF} ($0.2820$ / $0.2210$). Logged weight diagnostics confirm the Proposition~3 mechanism: QPP assigns $w_{\mathrm{con}} = 0.0000$ on empty KG queries versus $0.1193$ (ReDial) and $0.1518$ (INSPIRED) when active, and increases $w_{\mathrm{con}}$ on ReDial hits ($0.0753$) over misses ($0.0651$).
+    \item \textbf{\parplus{} vs.\ Listwise Reranking:} Replacing 60-item listwise reranking with BF16 Cross-Encoder $\to$ Constrained \parplus{} lifts R@10 by $+3.0$ (ReDial) and $+3.4$ (INSPIRED) points while slashing true end-to-end latency by $35.6\%$ ($1.55$\,s vs.\ $2.40$\,s; $1.69$\,s vs.\ $2.64$\,s) and tokens by $42.6\%$ ($3{,}179$ vs.\ $5{,}536$).
+    \item \textbf{Collaborative and Parametric Synergy:} Ablating \mvsb{}+$\mathrm{EASE}^R$ reduces R@10 by $-2.0$ / $-3.4$ points; ablating Dialogue-$k$NN drops R@10 by $-1.0$ / $-2.2$ points. Ablating the KG-grounded \texttt{par} stream leaves overall INSPIRED R@10 near-flat ($0.2434$) yet \textbf{collapses Long-Tail Recall@10 by $4\times$} ($0.1633 \to 0.0408$), proving that KG-grounded parametric world knowledge rescues long-tail films unseen during CF training.
+    \item \textbf{Sparsity-Dependent Hint Regime:} Omitting Stage-6a hints from \parplus{} (\texttt{w/o Signal Hints}) hurts sparse INSPIRED ($-1.9$ points R@10), where sparse CF benefits from explicit guidance; on dense ReDial, however, unhinted \parplus{} adds ensemble independence, boosting Top-1 precision (R@1 $0.0880$, NDCG@10 $0.1808$, TailR@10 $0.1009$) while hinted \parplus{} maximizes R@5/R@10 ($0.2220 / 0.3100$).
+\end{enumerate}
+
+\subsection{Multi-Scale Generalization: A Decoupled Scaling Law (7B $\to$ 14B $\to$ 32B)}
+\label{sec:multiscale}
+
+\begin{table*}[t]
+\centering
+\caption{Multi-scale generalization across \texttt{Qwen2.5-7B-Instruct}, \texttt{14B-Instruct}, and \texttt{32B-Instruct-AWQ} on ReDial ($n=500$), Full INSPIRED ($n=267$), and the \textbf{strictly matched $n=200$ \hardconst{} E2E cohort} (identical query IDs across all three scales; full $n=500$ 32B results appear in Table~\ref{tab:hardconst}). $^\dagger$\texttt{Static-Hybrid} performs no constraint verification and attains ZRR trivially via unconstrained broad-genre hits despite poor overall CPR ($0.105$--$0.380$).}
+\label{tab:multiscale}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llccccccccc@{}}
+\toprule
+ & & \multicolumn{2}{c}{\textbf{ReDial ($n=500$)}} & \multicolumn{2}{c}{\textbf{INSPIRED ($n=267$)}} & \multicolumn{5}{c}{\textbf{\hardconst{} E2E (Matched $n=200$)}} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-11}
+\textbf{Scale} & \textbf{Method} & \textbf{R@10} & \textbf{R@50} & \textbf{R@10} & \textbf{R@50} & \textbf{Sat-CSR} & \textbf{CPR} & \textbf{ZRR} & \textbf{Cost $\downarrow$} & \textbf{Opt.\ Gap $\downarrow$} \\
+\midrule
+\multirow{4}{*}{\textbf{7B}}
+ & Zero-Shot LLM & 0.1600 & 0.1980 & 0.1236 & 0.1498 & -- & -- & -- & -- & -- \\
+ & Static-Hybrid & 0.1740 & 0.3460 & 0.0412 & 0.1760 & 0.1981 & 0.1050 & 0.6389$^\dagger$ & N/A & N/A \\
+ & MACS-Style & 0.1880 & 0.3400 & 0.0637 & 0.1423 & \textbf{0.3926} & \textbf{0.1450} & \textbf{0.2222} & 2.0292 & 1.0435 \\
+ & \textbf{\argos{} (Ours)} & \textbf{0.2760} & \textbf{0.4460} & \textbf{0.2097} & \textbf{0.3071} & 0.3222 & 0.1350 & 0.1806 & \textbf{1.0733} & \textbf{0.0555} \\
+\midrule
+\multirow{4}{*}{\textbf{14B}}
+ & Zero-Shot LLM & 0.2020 & 0.3100 & 0.1685 & 0.2734 & -- & -- & -- & -- & -- \\
+ & Static-Hybrid & 0.1840 & 0.3700 & 0.1049 & 0.2023 & 0.3296 & 0.2250 & 0.5972$^\dagger$ & N/A & N/A \\
+ & MACS-Style & 0.1920 & 0.3620 & 0.0861 & 0.1461 & \textbf{0.7630} & \textbf{0.5300} & \textbf{0.5000} & 2.2171 & 1.2332 \\
+ & \textbf{\argos{} (Ours)} & \textbf{0.2760} & \textbf{0.4480} & \textbf{0.2023} & \textbf{0.3146} & 0.7426 & \textbf{0.5300} & 0.4167 & \textbf{1.0799} & \textbf{0.0251} \\
+\midrule
+\multirow{4}{*}{\textbf{32B-AWQ}}
+ & Zero-Shot LLM & 0.2180 & 0.2960 & 0.1461 & 0.2172 & -- & -- & -- & -- & -- \\
+ & Static-Hybrid & 0.2180 & 0.3840 & 0.0824 & 0.2172 & 0.4630 & 0.3800 & 0.7500$^\dagger$ & N/A & N/A \\
+ & MACS-Style & 0.2200 & 0.3820 & 0.0974 & 0.1798 & 0.9370 & 0.8050 & 0.7500 & 2.4333 & 1.5764 \\
+ & \textbf{\argos{} (Ours)} & \textbf{0.3100} & \textbf{0.4940} & \textbf{0.2397} & \textbf{0.4007} & \textbf{0.9444} & \textbf{0.8700} & \textbf{0.8333} & \textbf{0.8749} & \textbf{0.0282} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.95\textwidth]{figures/fig4_multiscale_scaling.pdf}
+    \caption{Multi-scale scaling across \texttt{Qwen2.5-7B}, \texttt{14B}, and \texttt{32B-AWQ}. (a--b) \argos{} at 7B/14B already outperforms every 32B baseline on open-chat recall. (c) On the strictly matched $n=200$ \hardconst{} E2E cohort, structured NL-to-DSL parsing undergoes a steep emergent phase transition from 7B $\to$ 14B $\to$ 32B.}
+    \label{fig:multiscale}
+\end{figure*}
+
+Table~\ref{tab:multiscale} and Figure~\ref{fig:multiscale} reveal a \emph{decoupled scaling law} in neuro-symbolic CRS:
+\begin{enumerate}[leftmargin=*,nosep]
+    \item \textbf{Architecture Dominates Model Size on Open-Chat CRS:} Even with a compact 7B backbone ($456$--$504$\,ms/turn), \argos{} (7B) achieves $0.2760$ R@10 on ReDial and $0.2097$ R@10 on INSPIRED—beating \emph{every} 32B baseline (\texttt{Static-Hybrid} $0.2180$/$0.0824$, \texttt{MACS} $0.2200$/$0.0974$, \texttt{Zero-Shot} $0.2180$/$0.1461$) by $+5.6$ to $+12.7$ points. Scaling to 32B-AWQ adds another $+3.4$ (ReDial) and $+3.0$ (INSPIRED) points.
+    \item \textbf{Emergent NL-to-DSL Phase Transition and the 7B/14B Tier-Gate Crossover:} On the strictly matched $n=200$ \hardconst{} E2E cohort, \argos{}'s Sat-CSR jumps sharply across scales: $32.22\%$ (7B) $\to$ $74.26\%$ (14B) $\to$ $94.44\%$ (32B-AWQ), while CPR climbs $13.50\% \to 53.00\% \to 87.00\%$ and ZRR climbs $18.06\% \to 41.67\% \to 83.33\%$. Audit of individual 7B/14B logs explains why \texttt{MACS-Style} slightly leads \argos{} on Sat-CSR at 7B ($0.3926$ vs.\ $0.3222$) and 14B ($0.7630$ vs.\ $0.7426$) before reversing at 32B: when a weak 7B/14B parser drops \texttt{CORE}/\texttt{NOT\_IN} tags and emits only 1--2 \texttt{SOFT} constraints, \argos{}'s Tier-Gate treats the sparse extraction as casual open-chat (protecting open-chat recall, where \argos{} leads \textsc{MACS} by $+8.8$--$14.6$ points), whereas \textsc{MACS}'s unconditional \texttt{Hard-All} filter still enforces those 1--2 partial predicates. Once Stage~1 reaches high DSL fidelity at 32B, \argos{} dominates \textsc{MACS} on \emph{every} matched-$200$ metric ($+6.5$ pts CPR, $+8.3$ pts ZRR, $-64.0\%$ cost, $56\times$ smaller Optimality Gap $0.0282$ vs.\ $1.5764$). Notably, whenever relaxation fires, Exact B\&B maintains near-zero Optimality Gap ($0.025$--$0.056$) at \emph{all three scales}.
+\end{enumerate}
+
+\subsection{Efficiency, Latency--Accuracy Frontier, and Trajectory Audit}
+\label{sec:efficiency}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.92\textwidth]{figures/fig5_latency_pareto.pdf}
+    \caption{True uncached end-to-end latency vs.\ Recall@10 on (a) ReDial ($n=500$) and (b) INSPIRED ($n=267$) using \texttt{Qwen2.5-32B-AWQ} on one A100-80GB. Both \texttt{Stage-1 Only} ($0.90$--$1.00$\,s) and full \argos{} ($1.55$--$1.69$\,s) strictly dominate \texttt{Static-Hybrid}, \texttt{MACS}, \texttt{Listwise Rerank}, \texttt{ARGOS-v1}, and \texttt{Best-of-3} in both accuracy and speed.}
+    \label{fig:latency}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{Cold uncached per-stage latency, QPP weight statistics ($\text{mean}\pm\text{std}$), and B\&B audit for \argos{} (\texttt{Qwen2.5-32B-AWQ}).}
+\label{tab:diagnostics}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Diagnostic Quantity} & \textbf{ReDial ($4{,}623$)} & \textbf{INSPIRED ($267$)} \\
+\midrule
+Stage 1: LLM Profiler (cold) & $465.7$\,ms & $539.9$\,ms \\
+Stages 2--3: 4-Stream + QPP & $195.6$\,ms & $164.3$\,ms \\
+Stage 4: Tier-Gated Verifier & $114.4$\,ms & $201.4$\,ms \\
+Stage 5: Exact B\&B Relax & $0.03$\,ms ($1.06\%$) & $0.22$\,ms ($3.37\%$) \\
+Stage 6: BF16 CE + \parplus{} & $702.8$\,ms & $780.3$\,ms \\
+\textbf{Total Uncached Latency} & \textbf{1,477.9\,ms} & \textbf{1,686.1\,ms} \\
+Tokens / LLM Calls (cold) & $3{,}186$ / $2.00$ & $3{,}483$ / $2.00$ \\
+\midrule
+$w_{\mathrm{sem}}$ / $w_{\mathrm{con}}$ & $0.082{\pm}0.018$ / $0.068{\pm}0.063$ & $0.090{\pm}0.019$ / $0.110{\pm}0.078$ \\
+$w_{\mathrm{col}}$ / $w_{\mathrm{par}}$ & $0.578{\pm}0.086$ / $0.273{\pm}0.078$ & $0.558{\pm}0.087$ / $0.242{\pm}0.075$ \\
+Active Rate (\texttt{con} / \texttt{par}) & $57.0\%$ / $96.9\%$ & $72.7\%$ / $96.6\%$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Figure~\ref{fig:latency} and Table~\ref{tab:diagnostics} document true uncached efficiency. Full \argos{} runs in $1.48$--$1.69$\,s/turn ($2.00$ calls, $3.19\text{k}$--$3.48\text{k}$ tokens), strictly faster than \texttt{Static-Hybrid} ($1.80$--$2.09$\,s, $5.00\text{k}$--$5.61\text{k}$ tokens), \texttt{MACS-Style} ($1.87$--$2.04$\,s), \texttt{Listwise Rerank} ($2.40$--$2.64$\,s), \texttt{ARGOS-v1} ($3.40$--$4.56$\,s), and \texttt{Best-of-3} ($4.39$--$5.14$\,s, $11.1\text{k}$--$12.7\text{k}$ tokens). For sub-second SLAs, \texttt{Stage-1 Only} achieves $0.83$--$1.00$\,s/turn ($1.00$ call) while keeping $99.9\%$ of ReDial R@10 ($0.2821$) and $100\%$ of Gold \hardconst{} guarantees.
+
+On \textsc{TraceBound}-style trajectory diagnostics, QPP smoothly adapts stream mass: $w_{\mathrm{con}}$ rises from $0.068$ on ReDial ($57.0\%$ queries with symbolic cues) to $0.110$ on INSPIRED ($72.7\%$ symbolic cues), while Stage~5 Exact B\&B fires selectively ($1.06\%$ ReDial: $38$ optimal relaxations, $11$ infeasible certificates; $3.37\%$ INSPIRED: $9$ relaxations), costing $<0.25$\,ms amortized.
+
+\subsection{Diagnostic Error Taxonomy and Worked Case Study}
+\label{sec:error_taxonomy}
+
+\begin{table}[t]
+\centering
+\caption{Exhaustive error taxonomy over open-chat Top-10 misses (paired vs.\ \texttt{No-Verifier}) and all $69/500$ \hardconst{} E2E failures of \argos{} (\texttt{Qwen2.5-32B-AWQ}).}
+\label{tab:error_taxonomy}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Error Category} & \textbf{Count} & \textbf{Share} \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{\textbf{Panel A: Open-Chat Top-10 Misses (ReDial $3{,}318$ / INSPIRED $203$)}}} \\
+Pool Retrieval Miss (Head Items) & $1{,}438$ / $109$ & $43.3\%$ / $53.7\%$ \\
+Pool Retrieval Miss (Long-Tail Items) & $803$ / $35$ & $24.2\%$ / $17.2\%$ \\
+Reranking Miss (In Top-50, Ranked $>10$) & $946$ / $43$ & $28.5\%$ / $21.2\%$ \\
+Verifier Pruned (In No-Ver.\ Top-50) & $131$ / $16$ & $3.9\%$ / $7.9\%$ \\
+\textit{Offset: Verifier Rescued into Top-10} & \textit{$+33$ / $+1$} & -- \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{\textbf{Panel B: \hardconst{} E2E Failures ($69 / 500 = 13.8\%$; Gold $= 0 / 500$)}}} \\
+\textbf{E1:} Missed / Misparsed \texttt{CORE} (C2--C5) & $33$ & $47.8\%$ \\
+\textbf{E2:} False \texttt{infeasible\_core} (C4--C5) & $24$ & $34.8\%$ \\
+\textbf{E5:} False Satisfiable (\texttt{CORE} Demotion, C6) & $10$ & $14.5\%$ \\
+\textbf{E3:} Missed Soft / 2-Hop Constraint (C3) & $2$ & $2.9\%$ \\
+Symbolic Execution / B\&B Optimality Bugs & $0$ & $0.0\%$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table*}[t]
+\centering
+\caption{Worked end-to-end case study from \hardconst{} E2E (\texttt{C4\_006}, \texttt{Qwen2.5-32B-AWQ}). \textbf{Utterance:} \emph{``Looking for an adventure animation movie released specifically in 1974, rated at least 8.6 on IMDb, and under 80 minutes long.''} \textbf{Gold DSL:} \texttt{genre ALL [adventure, animation] (CORE)}, \texttt{year == 1974 (SOFT)}, \texttt{imdb >= 8.6 (SOFT)}, \texttt{runtime <= 80 min (OPTIONAL)}; exact matches $|\Match{\mathcal{C}}|=0<\tau$.}
+\label{tab:case_study}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lp{5.8cm}p{5.8cm}ccc@{}}
+\toprule
+\textbf{System} & \textbf{Relaxation Action Taken ($\Delta\mathcal{C}$)} & \textbf{Top-3 Returned Catalog Movies} & \textbf{CPR} & \textbf{Cost $J$} & \textbf{Opt.\ Gap} \\
+\midrule
+\textbf{\argos{} (Exact B\&B)} & Widens \texttt{year} $\to[1971,1977]$ ($0.075$), \texttt{imdb} $\ge 7.4$ ($0.400$), \texttt{runtime} $\le 95$\,m ($0.058$) in $48$ states / $6.86$\,ms. Retains all 4 intents closely. & \emph{Snoopy Come Home} (1972, IMDb 7.4, 81m); \emph{Here Comes Peter Cottontail} (1971, 7.5, 60m); \emph{Rikki-Tikki-Tavi} (1975, 8.0, 30m). & \textbf{1.0} & \textbf{0.533} & \textbf{0.000} \\
+\midrule
+MACS-Style (Static Drop) & Statically \textbf{drops all 3} non-core constraints (\texttt{runtime}, \texttt{imdb}, \texttt{year}) wholesale, leaving only \texttt{genre ALL [adv, anim]}. & \emph{Watership Down} (1978, 7.6, 91m); \emph{Rikki-Tikki-Tavi} (1975, 8.0, 30m); \emph{Robin Hood} (1973, 7.6, 83m). & 1.0 & 2.350 & 1.817 \\
+\midrule
+ARGOS-v1 (Pure-LLM) & Uncalibrated LLM prompt relaxation drifts decades and fails to enforce \texttt{genre ALL} on 1 of top-5 items (\texttt{core\_item\_rate}$=0.80$). & \emph{Rikki-Tikki-Tavi} (1975, 8.0, 30m); \emph{Balto} (1995, 7.1, 78m); \emph{Alice in Wonderland} (1951, 7.4, 75m). & 0.0 & N/A & N/A \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+Table~\ref{tab:error_taxonomy} and Table~\ref{tab:case_study} ground our quantitative findings in concrete diagnostics:
+\begin{itemize}[leftmargin=*,nosep]
+    \item \textbf{Open-Chat CRS Misses:} On full ReDial, $67.5\%$ of Top-10 misses lie outside the Top-300 pool (including $24.2\%$ long-tail misses) and $28.5\%$ are Top-50 ranking misses. Only $3.95\%$ ($131/3{,}318$, partly offset by $+33$ rescued turns) are pruned by the Tier-Gated Verifier.
+    \item \textbf{\hardconst{} E2E Failures ($69/500 = 13.8\%$):} With $0/500$ failures on Gold, 100\% of E2E failures stem from Stage~1 NL-to-DSL parsing: \textbf{E1 ($47.8\%$)} drops or misparses a core constraint (e.g., \texttt{C2\_001} omitting combined MPAA caps or \texttt{C3\_021} parsing collaborator names as direct \texttt{IN}); \textbf{E2 ($34.8\%$)} over-promotes a \texttt{SOFT} attribute to \texttt{CORE} on C5 conflicts ($19/24$), causing faithful \texttt{infeasible\_core} refusal; and \textbf{E5 ($14.5\%$)} demotes a \texttt{CORE} clause on C6 ($10/50$). Even under E2, Theorem~\ref{thm:core} guarantees \argos{} errs strictly toward safety rather than hallucinating violating items.
+    \item \textbf{Worked End-to-End Case Study (\texttt{C4\_006}):} Table~\ref{tab:case_study} contrasts all three relaxation paradigms on a real over-constrained query from \hardconst{} E2E. Exact B\&B achieves $4.4\times$ lower cost than \textsc{MACS} ($0.533$ vs.\ $2.350$) by minimally widening year, rating, and runtime rather than dropping all three constraints, while \texttt{ARGOS-v1} drifts across four decades and violates the core genre conjunction.
+\end{itemize}
+
+% =========================================================================
+% SECTION 7: DISCUSSION, LIMITATIONS, AND BROADER IMPACT
+% =========================================================================
+\section{Discussion, Limitations, and Broader Impact}
+\label{sec:limitations}
+
+Our empirical and theoretical findings highlight four key limitations, design implications, and broader-impact considerations:
+\begin{enumerate}[leftmargin=*,nosep]
+    \item \textbf{NL-to-DSL Bottleneck Below 32B:} While retrieval and Exact B\&B scale smoothly down to 7B, E2E parsing accuracy drops sharply below 32B ($32.2\%$ at 7B vs.\ $94.4\%$ at 32B). Grammar-constrained structured decoding or lightweight LoRA distillation strictly for the Stage~1 semantic parser—keeping downstream verification and B\&B untouched—is a promising avenue to bring 7B E2E compliance above $90\%$.
+    \item \textbf{Offline Evaluation vs.\ Interactive Human Studies:} Offline Recall@K penalizes valid recommendations differing from the single historical annotator target \cite{wang2023ievalm}. Pairing \argos{}'s auditable relaxation diffs $\Delta\mathcal{C}$ with interactive user simulators \cite{yoon2024usersim,bernard2026usersimcrsv2} and human trust evaluations is an important next phase.
+    \item \textbf{Domain Scope and KG Completeness:} Because Definition~\ref{def:lattice} and Algorithm~\ref{alg:bnb} require only monotone attribute lattices and inverted indexes, porting \argos{} to e-commerce (price, brand, compatibility) or travel (budget, dates, transit hops) requires only schema registration. However, deterministic symbolic filtering assumes accurate KG metadata; missing attributes (e.g., unannotated MPAA ratings) may cause conservative exclusion, motivating hybrid open-world imputation.
+    \item \textbf{Broader Impact and Privacy:} Running 100\% on local open-weight models (\texttt{Qwen2.5-7B/14B/32B}, \texttt{BGE}) removes proprietary API lock-in, preserves conversation privacy on-premise, and provides deterministic auditability for every recommendation and constraint compromise.
+\end{enumerate}
+
+% =========================================================================
+% SECTION 8: CONCLUSION
+% =========================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We introduced \argos{}, an LLM-training-free neuro-symbolic conversational recommendation framework that bridges high-recall open-chat recommendation and provably reliable hard-constraint satisfaction. By combining leakage-free four-stream retrieval, QPP-calibrated dynamic WRRF (Proposition~3), Tier-Gated Neuro-Symbolic Dual Verification, Exact Best-First Branch-and-Bound KG Relaxation over monotone finite lattices (Theorems~1--2), and constrained generative refinement (\parplus{}), \argos{} eliminates out-of-catalog hallucinations, cuts relaxation cost by over $61\%$ in $<8.4$\,ms without LLM calls, achieves $100\%$ Gold / $94.5\%$ E2E compliance and $100\%$ multi-turn state tracking, and delivers $0.2823$ Recall@10 ($0.4869$ Recall@50) across all $4{,}623$ ReDial test dialogues using local open-weight models. We hope our theoretical framework, empirical confirmation of the \textsc{TraceBound} weighting collapse, decoupled scaling findings, and \hardconst{} benchmark advance trustworthy neuro-symbolic conversational AI.
+
+% =========================================================================
+% APPENDIX A: REPRODUCIBILITY & IMPLEMENTATION DETAILS
+% =========================================================================
+\appendix
+\section{Reproducibility and Hyperparameter Specification}
+\label{app:repro}
+
+\begin{table*}[t]
+\centering
+\caption{Complete reproducibility and hyperparameter specification for all \argos{} experiments.}
+\label{tab:repro}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Component} & \textbf{Exact Configuration} \\
+\midrule
+Hardware & 1$\times$ NVIDIA A100-SXM4-80GB (vLLM continuous batching, local execution) \\
+Primary / Scaling LLMs & \texttt{Qwen/Qwen2.5-32B-Instruct-AWQ} (\texttt{awq\_marlin}); \texttt{Qwen2.5-14B-Instruct} \& \texttt{7B-Instruct} (BF16) \\
+Decoding & Greedy ($\text{temperature}=0.0$, $\text{seed}=42$, \texttt{max\_model\_len}$=8192$, pinned prompt hash \texttt{79974c357d550e0e}) \\
+Dense Encoder & \texttt{BAAI/bge-large-en-v1.5} ($d=1024$, exact cosine FAISS); Cross-Encoder: \texttt{BAAI/bge-reranker-v2-m3} (BF16, top-$120$) \\
+\mvsb{} Ensemble & 3 seeds ($\{42, 102, 202\}$), $h=512$, dropout $0.38$, AdamW, label smoothing $0.10$, 90/10 train-only early stop ($<15$\,s fit) \\
+Closed-Form / Collab CF & $0.45\,\mathrm{EASE}^R(\lambda{=}150) + 0.55\,\text{DirectedRidge}(\lambda{=}50)$; Collab weights: \mvsb{} $0.48$, Dlg-$k$NN $0.22$, ItemCF $0.20$, 2-hop KG $0.10$ \\
+QPP Router & Base prior $\mathbf{b}=(0.12, 0.14, 0.44, 0.30)$; $k_{\mathrm{col,par}}=25$, $k_{\mathrm{sem,con}}=60$; soft seen discount $0.45\times$ \\
+Verifier \& B\&B Solver & $\tau=3$, $\alpha_{\mathrm{core}}=\infty$, $\alpha_{\mathrm{soft}}=1.0$, $\alpha_{\mathrm{opt}}=0.35$, $B_{\max}=5000$ (0\% exhaustion across all runs) \\
+Stage 6b \parplus{} & $0.62/(12{+}r_{6a}) + 0.38/(10{+}r_{\mathrm{par+}})$, strictly projected onto $F=\Match{\mathcal{C}^*}\setminus E_{\mathrm{excl}}$; adaptive $k_{\mathrm{gen}}\in\{15,50\}$ \\
+Statistical Protocol & $10{,}000$-resample percentile Bootstrap 95\% CI; exact binomial McNemar / two-sided Wilcoxon + Bonferroni correction \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+Table~\ref{tab:repro} summarizes all model checkpoints, decoding settings, and hyperparameters. All code (revision \texttt{380a7a3}), 10/10 passing unit and theorem verification tests (including exhaustive brute-force verification of Theorem~1 over synthetic lattices and Theorem~2 hard-set compliance), \hardconst{} benchmark files, and raw per-turn JSONL logs are archived for deterministic reproduction.
+
+\bibliographystyle{elsarticle-num}
+\bibliography{references}
+
+\end{document}
