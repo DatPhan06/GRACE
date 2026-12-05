@@ -100,6 +100,21 @@ def load_jsonl_metrics(jsonl_path: Path | str) -> Dict[str, Dict[str, Any]]:
     return by_id
 
 
+def holm_bonferroni_adjust(p_values: Sequence[float]) -> List[float]:
+    """Step-down Holm-Bonferroni family-wise error rate (FWER) correction."""
+    m = len(p_values)
+    if m == 0:
+        return []
+    indexed = sorted(enumerate(float(p) for p in p_values), key=lambda kv: kv[1])
+    adjusted = [1.0] * m
+    running_max = 0.0
+    for rank, (orig_idx, p) in enumerate(indexed):
+        val = min(1.0, p * (m - rank))
+        running_max = max(running_max, val)
+        adjusted[orig_idx] = running_max
+    return adjusted
+
+
 def compare_runs(
     jsonl_a: Path | str,
     jsonl_b: Path | str,
@@ -116,8 +131,9 @@ def compare_runs(
         return {"common_n": 0, "comparisons": {}}
 
     comparisons: Dict[str, Any] = {}
-    n_tests = len(metrics)
-    for mk in metrics:
+    raw_ps: List[float] = []
+    mk_list = list(metrics)
+    for mk in mk_list:
         va = [float(rec_a[i]["metrics"].get(mk, float("nan"))) for i in common_ids]
         vb = [float(rec_b[i]["metrics"].get(mk, float("nan"))) for i in common_ids]
         ma, lo_a, hi_a = bootstrap_ci(va, n_resamples=n_resamples, seed=seed)
@@ -125,7 +141,7 @@ def compare_runs(
         pboot = paired_bootstrap_test(va, vb, n_resamples=n_resamples, seed=seed)
         extra = mcnemar_test(va, vb) if mk in binary_metrics else wilcoxon_paired_test(va, vb)
         p_raw = extra["p_value"]
-        p_bonf = min(1.0, p_raw * n_tests)
+        raw_ps.append(p_raw)
         comparisons[mk] = {
             "mean_a": round(ma, 5),
             "ci95_a": [round(lo_a, 5), round(hi_a, 5)],
@@ -135,10 +151,16 @@ def compare_runs(
             "delta_ci95": [round(pboot["ci_low"], 5), round(pboot["ci_high"], 5)],
             "p_bootstrap": round(pboot["p_value"], 6),
             "p_paired_test": round(p_raw, 6),
-            "p_bonferroni": round(p_bonf, 6),
-            "sig_05": p_bonf < 0.05,
-            "sig_01": p_bonf < 0.01,
         }
+
+    holm_ps = holm_bonferroni_adjust(raw_ps)
+    n_tests = len(mk_list)
+    for mk, p_raw, p_holm in zip(mk_list, raw_ps, holm_ps):
+        p_bonf = min(1.0, p_raw * n_tests)
+        comparisons[mk]["p_holm"] = round(p_holm, 6)
+        comparisons[mk]["p_bonferroni"] = round(p_bonf, 6)
+        comparisons[mk]["sig_05"] = p_holm < 0.05
+        comparisons[mk]["sig_01"] = p_holm < 0.01
 
     return {"common_n": len(common_ids), "comparisons": comparisons}
 

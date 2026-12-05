@@ -17,7 +17,10 @@ except ImportError:
             return _dec
     pytest = _DummyPytest()  # type: ignore[assignment]
 
-from argos_ns.benchmark.build_hard_const import build_crs_hardconst_benchmark
+from argos_ns.benchmark.build_hard_const import (
+    build_crs_hardconst_benchmark,
+    build_crs_hardconst_natural,
+)
 from argos_ns.constraints.models import (
     ConstraintSet,
     PriorityTier,
@@ -27,6 +30,8 @@ from argos_ns.constraints.models import (
 )
 from argos_ns.constraints.relaxation import (
     ExactKGRelaxationEngine,
+    FastDiagLatticeRelaxationEngine,
+    GreedyLatticeRelaxationEngine,
     StaticSequentialRelaxationEngine,
     build_relaxation_lattice,
 )
@@ -35,12 +40,15 @@ from argos_ns.constraints.verifier import (
     evaluate_constraint_conjunction,
     evaluate_symbolic_constraint,
 )
+from argos_ns.eval.metrics import compute_external_gold_relaxation_cost, evaluate_hardconst_record
+from argos_ns.eval.stats import holm_bonferroni_adjust
 from argos_ns.kg.engine import KnowledgeGraphEngine
 from argos_ns.llm.backend import RuleBasedFallbackBackend
 from argos_ns.pipeline import ARGOSNSPipeline, PRESET_CONFIGS, SessionConstraintState
 from argos_ns.reranking.decoupled import DecoupledReranker
-from argos_ns.retrieval.collaborative import CollaborativeRetriever
+from argos_ns.retrieval.collaborative import CollaborativeRetriever, strip_target_turn_causal
 from argos_ns.retrieval.hybrid import HybridRetriever
+from argos_ns.retrieval.neural_cf import DualSpaceSBProjector
 from argos_ns.retrieval.qpp_router import QPPRouter, compute_stream_signals
 from argos_ns.retrieval.semantic import SemanticRetriever
 
@@ -379,3 +387,240 @@ def test_generative_refine_strictly_respects_theorem2_hard_set(inspired_kg: Know
     assert len(fused) == 20
     assert all(mid in allowed for mid in fused)
     assert all(mid in inspired_kg.movies for mid in fused)
+
+
+def test_theorem2_exclude_ids_scott_cooper_counterexample_fixed(inspired_kg: KnowledgeGraphEngine) -> None:
+    """P0-2 Regression Test: When exclude_ids exhausts ALL films of a CORE director
+    (e.g., Scott Cooper), BOTH the exact solver AND every pipeline mode (run_turn & run_batch,
+    generative_refine, stage1_only, decoupled, none) MUST return ZERO core-violating or
+    excluded items!
+    """
+    sc_films = sorted(inspired_kg.by_director.get("scott cooper", ()))
+    assert len(sc_films) >= 3, "Expected Scott Cooper films in INSPIRED KG"
+
+    cs = ConstraintSet(
+        symbolic=[
+            SymbolicConstraint(SymbolicField.DIRECTOR, SymbolicOp.IN, ("scott cooper",), PriorityTier.CORE),
+            SymbolicConstraint(SymbolicField.YEAR, SymbolicOp.GTE, 2025, PriorityTier.SOFT),
+        ]
+    )
+
+    # 1. Solver itself must certify infeasible_core under exclude_ids
+    exact = ExactKGRelaxationEngine(inspired_kg, min_candidates_tau=3)
+    res_rel = exact.relax(cs.symbolic, tau=3, exclude_ids=set(sc_films))
+    assert res_rel.status == "infeasible_core"
+    assert len(res_rel.matched_ids) == 0
+    assert res_rel.core_preserved is True
+
+    # 2. Full pipeline (both run_turn and run_batch) across reranker modes must return 0 violating items!
+    sem = SemanticRetriever(inspired_kg, backend="tfidf")
+    col = CollaborativeRetriever(inspired_kg)
+    ret = HybridRetriever(inspired_kg, sem, col, QPPRouter("qpp_zeroshot"))
+    llm = RuleBasedFallbackBackend(inspired_kg)
+    rr = DecoupledReranker(inspired_kg, cross_encoder_model=None, llm_backend=llm, use_cross_encoder=False, use_llm_stage2=False)
+
+    for cfg_name in ("argos_ns", "ablation_stage1_only", "ablation_listwise_rerank", "greedy_lattice", "fastdiag_lattice", "macs_style"):
+        pipe = ARGOSNSPipeline(inspired_kg, ret, rr, llm, PRESET_CONFIGS[cfg_name])
+        out_turn = pipe.run_turn(
+            conversation="USER: Strictly a Scott Cooper movie after 2025.",
+            explicit_constraints=cs,
+            exclude_ids=sc_films,
+            top_k=5,
+        )
+        assert out_turn.ranked_ids == [], f"Theorem 2 breach in run_turn ({cfg_name}): {out_turn.ranked_ids}"
+
+        out_batch = pipe.run_batch(
+            [
+                {
+                    "conversation": "USER: Strictly a Scott Cooper movie after 2025.",
+                    "explicit_constraints": cs,
+                    "exclude_ids": sc_films,
+                    "top_k": 5,
+                }
+            ]
+        )[0]
+        assert out_batch.ranked_ids == [], f"Theorem 2 breach in run_batch ({cfg_name}): {out_batch.ranked_ids}"
+
+
+def test_definition1_exhaustive_hop2_monotonicity(
+    redial_kg: KnowledgeGraphEngine, inspired_kg: KnowledgeGraphEngine
+) -> None:
+    """P0-2 Regression Test: Definition 1(3) set-inclusion monotonicity M_G(c^(l)) <= M_G(c^(l+1))
+    MUST hold for 100.0% of ALL directors and actors across BOTH ReDial and INSPIRED KGs!
+    """
+    for kg in (redial_kg, inspired_kg):
+        for d, d_films in kg.by_director.items():
+            hop2 = kg.movies_by_collaborators_of(d, entity_role="director")
+            assert d_films.issubset(hop2), f"Director monotonicity violation on {kg.dataset_name}: {d}"
+        for a, a_films in kg.by_actor.items():
+            hop2 = kg.movies_by_collaborators_of(a, entity_role="actor")
+            assert a_films.issubset(hop2), f"Actor monotonicity violation on {kg.dataset_name}: {a}"
+
+
+def test_same_lattice_solvers_and_exact_ucs_dominance(inspired_kg: KnowledgeGraphEngine) -> None:
+    """P0-4 Verification: Greedy-Lattice and FastDiag-Lattice operate on the exact same
+    lattice as Exact-UCS, always preserve CORE constraints, and Exact-UCS achieves <= cost
+    on every query.
+    """
+    tau = 3
+    exact = ExactKGRelaxationEngine(inspired_kg, min_candidates_tau=tau)
+    greedy = GreedyLatticeRelaxationEngine(inspired_kg, min_candidates_tau=tau)
+    fastdiag = FastDiagLatticeRelaxationEngine(inspired_kg, min_candidates_tau=tau)
+    static = StaticSequentialRelaxationEngine(inspired_kg, min_candidates_tau=tau)
+
+    queries, _ = build_crs_hardconst_benchmark(
+        inspired_kg,
+        seed=99,
+        tau=tau,
+        target_counts={
+            "C1_conjunctive": 2,
+            "C2_exclusion": 2,
+            "C3_multihop": 2,
+            "C4_overconstrained_soft": 25,
+            "C5_entity_conflict": 20,
+            "C6_core_infeasible": 5,
+        },
+        num_multiturn=4,
+    )
+    for q in queries:
+        cs = q.to_constraint_set().symbolic
+        cores = [c for c in cs if c.priority == PriorityTier.CORE]
+        core_sat = evaluate_constraint_conjunction(inspired_kg, cores) if cores else inspired_kg.all_ids
+        r_ex = exact.relax(cs, tau=tau)
+        for eng in (greedy, fastdiag, static):
+            r_b = eng.relax(cs, tau=tau)
+            assert r_b.matched_ids.issubset(core_sat)
+            if r_ex.status == "infeasible_core":
+                assert r_b.status == "infeasible_core"
+            else:
+                assert r_ex.total_cost <= r_b.total_cost + 1e-9
+
+
+def test_external_gold_optimality_gap_strictly_nonnegative(inspired_kg: KnowledgeGraphEngine) -> None:
+    """P0-5 Verification: External Gold-Evaluated Relaxation Cost guarantees optimality_gap >= 0
+    ALWAYS, even when a system omits a SOFT constraint and returns loose movies!
+    """
+    queries, _ = build_crs_hardconst_benchmark(
+        inspired_kg,
+        seed=42,
+        tau=3,
+        target_counts={
+            "C1_conjunctive": 2,
+            "C2_exclusion": 2,
+            "C3_multihop": 2,
+            "C4_overconstrained_soft": 20,
+            "C5_entity_conflict": 15,
+            "C6_core_infeasible": 2,
+        },
+        num_multiturn=0,
+    )
+    for q in queries:
+        if q.category not in ("C4_overconstrained_soft", "C5_entity_conflict"):
+            continue
+        gold_cs = q.to_constraint_set().symbolic
+        # 1. Exact optimal candidates must yield gap == 0.0
+        m_opt = evaluate_hardconst_record(
+            kg=inspired_kg,
+            recommended_ids=q.gold_candidate_ids[:5],
+            gold_constraints=gold_cs,
+            is_satisfiable=q.is_satisfiable,
+            is_core_feasible=q.is_core_feasible,
+            optimal_relax_cost=q.optimal_relax_cost,
+            eval_k=5,
+            tau=3,
+        )
+        assert m_opt["zrr"] == 1.0
+        assert abs(m_opt["optimality_gap"]) < 1e-6
+
+        # 2. Arbitrary core-only candidates (simulating an E2E LLM that omitted ALL soft constraints!)
+        cores = [c for c in gold_cs if c.priority == PriorityTier.CORE]
+        core_only = sorted(evaluate_constraint_conjunction(inspired_kg, cores))[:5]
+        m_loose = evaluate_hardconst_record(
+            kg=inspired_kg,
+            recommended_ids=core_only,
+            gold_constraints=gold_cs,
+            is_satisfiable=q.is_satisfiable,
+            is_core_feasible=q.is_core_feasible,
+            optimal_relax_cost=q.optimal_relax_cost,
+            reported_relax_cost=0.0,  # would previously have caused a negative gap!
+            relax_status="relaxed_optimal",
+            eval_k=5,
+            tau=3,
+        )
+        assert m_loose["optimality_gap"] >= 0.0, f"Negative gap on {q.query_id}: {m_loose['optimality_gap']}"
+
+
+def test_strict_causal_strip_and_natural_benchmark_and_mvsb_params(
+    redial_kg: KnowledgeGraphEngine, inspired_kg: KnowledgeGraphEngine
+) -> None:
+    """Verify P0-1 causal stripping, P0-3 MV-SBNet parameter count, P0-4 Natural benchmark,
+    col_only 0-LLM-call mode, and Holm-Bonferroni correction.
+    """
+    # 1. Causal stripping drops masked target turns AND INSPIRED strategy tags
+    raw = [
+        "RECOMMENDER: <opinion_inquiry> What genres do you like?",
+        "SEEKER: I love sci-fi thrillers.",
+        "RECOMMENDER: <self_modeling> Try [SUGGESTED_MOVIE], a great heist thriller!",
+    ]
+    cleaned = strip_target_turn_causal(raw)
+    assert len(cleaned) == 2
+    assert all("suggested_movie" not in ln.lower() for ln in cleaned)
+    assert all("<" not in ln for ln in cleaned)
+
+    # 2. Unconfounded 4-stream router modes
+    r_stat = QPPRouter(mode="static_4stream")
+    r_llm4 = QPPRouter(mode="llm_4stream")
+    sigs = {
+        "sem": compute_stream_signals("sem", [("1", 0.9), ("2", 0.7)]),
+        "con": compute_stream_signals("con", []),
+        "col": compute_stream_signals("col", [("1", 1.0), ("3", 0.5)]),
+        "par": compute_stream_signals("par", [("2", 0.8), ("4", 0.4)]),
+    }
+    w_s = r_stat.predict_weights(sigs)
+    assert w_s["con"] == 0.0 and w_s["par"] > 0.0 and abs(sum(w_s.values()) - 1.0) < 1e-9
+    w_l = r_llm4.predict_weights(sigs, llm_weights={"w_sem": 0.2, "w_con": 0.2, "w_col": 0.3, "w_par": 0.3})
+    assert w_l["con"] == 0.0 and abs(w_l["par"] - 0.375) < 1e-6 and abs(sum(w_l.values()) - 1.0) < 1e-9
+
+    # 3. Exact MV-SBNet parameter count check (~6.97M/member on ReDial, ~11.97M/member on INSPIRED)
+    p_rd_1, p_rd_3 = DualSpaceSBProjector.count_mvsb_params(1024, len(redial_kg.movies), len(redial_kg.by_genre))
+    p_in_1, p_in_3 = DualSpaceSBProjector.count_mvsb_params(1024, len(inspired_kg.movies), len(inspired_kg.by_genre))
+    assert 6_500_000 <= p_rd_1 <= 7_500_000 and p_rd_3 == 3 * p_rd_1
+    assert 11_500_000 <= p_in_1 <= 12_500_000 and p_in_3 == 3 * p_in_1
+
+    # 4. Held-out CRS-HardConst-Natural benchmark builds cleanly with priority-reversed queries
+    nat = build_crs_hardconst_natural(
+        inspired_kg,
+        seed=1042,
+        target_counts={
+            "N1_conjunctive_paraphrased": 4,
+            "N2_exclusion_paraphrased": 4,
+            "N3_multihop_paraphrased": 4,
+            "N4_priority_reversed": 6,
+            "N5_entity_conflict_paraphrased": 4,
+            "N6_core_infeasible_paraphrased": 4,
+        },
+    )
+    assert len(nat) == 26
+    assert any(
+        q.category == "N4_priority_reversed"
+        and any(c["field"] in ("actor", "year") and c["priority"] == "core" for c in q.constraints)
+        for q in nat
+    )
+
+    # 5. col_only uses ZERO LLM calls
+    sem = SemanticRetriever(inspired_kg, backend="tfidf")
+    col = CollaborativeRetriever(inspired_kg)
+    ret = HybridRetriever(inspired_kg, sem, col, QPPRouter("qpp_zeroshot"))
+    llm = RuleBasedFallbackBackend(inspired_kg)
+    rr = DecoupledReranker(inspired_kg, cross_encoder_model=None, llm_backend=llm, use_cross_encoder=False, use_llm_stage2=False)
+    pipe_col = ARGOSNSPipeline(inspired_kg, ret, rr, llm, PRESET_CONFIGS["col_only"])
+    res_col = pipe_col.run_turn("USER: I loved The Matrix (1999)", top_k=10)
+    assert res_col.llm_usage["llm_calls"] == 0
+    assert res_col.stream_counts["sem"] == 0 and res_col.stream_counts["par"] == 0
+
+    # 6. Holm-Bonferroni monotonicity
+    adj = holm_bonferroni_adjust([0.001, 0.04, 0.03, 0.20])
+    assert abs(adj[0] - 0.004) < 1e-12
+    assert abs(adj[2] - 0.09) < 1e-12
+    assert abs(adj[1] - 0.09) < 1e-12
+    assert abs(adj[3] - 0.20) < 1e-12

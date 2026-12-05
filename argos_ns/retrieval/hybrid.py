@@ -158,6 +158,7 @@ class HybridRetriever:
         seen_ids: Optional[Sequence[str]] = None,
         dialog_text: str = "",
         use_multi_query: bool = True,
+        enable_semantic: bool = True,
         enable_collab: bool = True,
         enable_dialogue_knn: bool = True,
         enable_sb_projector: bool = True,
@@ -171,15 +172,19 @@ class HybridRetriever:
         excl = set(exclude_ids or ())
         seen_set = set(seen_ids or ())
 
-        # 1. Semantic stream (Multi-query + immediate last-turn anchor, or single query for ablation)
-        eff_queries = list(semantic_queries) if use_multi_query else list(semantic_queries[:1])
-        if use_multi_query and dialog_text:
-            lines = [ln.strip() for ln in dialog_text.splitlines() if ln.strip()]
-            if lines:
-                last_focus = " ".join(lines[-2:])[-320:]
-                if last_focus and last_focus not in eff_queries:
-                    eff_queries.append(last_focus)
-        sem_list = self.semantic.retrieve(eff_queries, top_k=n_stream)
+        # 1. Semantic stream (Multi-query + immediate last-turn anchor, or disabled for col_only)
+        eff_queries: List[str] = []
+        if enable_semantic:
+            eff_queries = list(semantic_queries) if use_multi_query else list(semantic_queries[:1])
+            if use_multi_query and dialog_text:
+                lines = [ln.strip() for ln in dialog_text.splitlines() if ln.strip()]
+                if lines:
+                    last_focus = " ".join(lines[-2:])[-320:]
+                    if last_focus and last_focus not in eff_queries:
+                        eff_queries.append(last_focus)
+            sem_list = self.semantic.retrieve(eff_queries, top_k=n_stream) if eff_queries else []
+        else:
+            sem_list = []
 
         # 2. Structured KG stream (evaluates all active symbolic constraints)
         active_sym = constraints.active_symbolic()

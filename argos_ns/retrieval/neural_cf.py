@@ -346,7 +346,15 @@ class DualSpaceSBProjector:
                     loaded_models.append(m)
                 self._models = loaded_models
                 self.is_fitted = True
-                return {"sb_fitted": 1, "sb_cached": 1, "n_ensemble": len(loaded_models), "train_examples": n_tr}
+                p_per = int(sum(p.numel() for p in loaded_models[0].parameters())) if loaded_models else 0
+                return {
+                    "sb_fitted": 1,
+                    "sb_cached": 1,
+                    "n_ensemble": len(loaded_models),
+                    "train_examples": n_tr,
+                    "params_per_member": p_per,
+                    "total_params_ensemble": p_per * len(loaded_models),
+                }
 
         models: List[Any] = []
         val_r10s: List[float] = []
@@ -420,13 +428,34 @@ class DualSpaceSBProjector:
 
         self._models = models
         self.is_fitted = True
+        p_per = int(sum(p.numel() for p in models[0].parameters())) if models else 0
         return {
             "sb_fitted": 1,
             "sb_cached": 0,
             "n_ensemble": len(models),
             "train_examples": n_tr,
+            "params_per_member": p_per,
+            "total_params_ensemble": p_per * len(models),
             "internal_val_r10_mean": round(float(np.mean(val_r10s)), 4),
         }
+
+    @staticmethod
+    def count_mvsb_params(d_emb: int, n_items: int, n_genres: int, h_dim: int = 512, n_ensemble: int = 3) -> Tuple[int, int]:
+        """Exact analytical parameter count for _MVSBNet (per member, total ensemble)."""
+        in_dim = 3 * d_emb + n_genres
+        per_member = (
+            (in_dim * h_dim + h_dim)   # fc1
+            + (2 * h_dim)              # ln1
+            + (h_dim * h_dim + h_dim)  # fc2
+            + (d_emb * h_dim)          # skip_full
+            + (d_emb * h_dim)          # skip_last
+            + (2 * h_dim)              # ln2
+            + (d_emb * h_dim)          # item_proj
+            + (n_items * h_dim)        # cf_emb
+            + n_items                  # item_bias
+            + 2                        # logit_scale + sem_res_w
+        )
+        return per_member, per_member * n_ensemble
 
     def score_query(
         self,

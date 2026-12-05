@@ -141,10 +141,13 @@ def extract_feature_vector(
 
 
 class QPPRouter:
-    """Adaptive 4-Stream WRRF weight router supporting 4 comparable experimental modes:
-      - 'fixed': GRACE static 3-stream weights (0.40, 0.35, 0.25, 0.0)
-      - 'llm': ARGOS-v1 raw LLM-predicted weights
-      - 'qpp_zeroshot': Zero-shot QPP/Entropy-gated weights (no calibration needed)
+    """Adaptive 4-Stream WRRF weight router supporting unconfounded experimental modes:
+      - 'fixed': Legacy GRACE static 3-stream weights (0.40, 0.35, 0.25, 0.0)
+      - 'llm': Legacy 3-stream LLM-predicted weights
+      - 'static_4stream': Static 4-stream prior b=(0.12, 0.14, 0.44, 0.30) WITH active_mask
+      - 'static_4stream_nomask': Static 4-stream prior b=(0.12, 0.14, 0.44, 0.30) WITHOUT active_mask
+      - 'llm_4stream': Unconfounded 4-stream LLM-predicted weights WITH active_mask
+      - 'qpp_zeroshot': Zero-shot QPP/Entropy-gated 4-stream weights
       - 'qpp_calibrated': Regularized 9-parameter shared-feature softmax router with
                           dev-CV shrinkage toward qpp_zeroshot (prevents dev overfitting)
     """
@@ -214,6 +217,19 @@ class QPPRouter:
             w = np.array([0.40, 0.35, 0.25, 0.0], dtype=np.float64)
             return {s: float(w[i]) for i, s in enumerate(STREAMS)}
 
+        if self.mode == "static_4stream_nomask":
+            w = self.base_prior / np.sum(self.base_prior)
+            return {s: float(w[i]) for i, s in enumerate(STREAMS)}
+
+        if self.mode == "static_4stream":
+            if float(np.sum(active_mask)) == 0.0:
+                w = self.base_prior / np.sum(self.base_prior)
+            else:
+                raw = active_mask * self.base_prior
+                tot = float(np.sum(raw))
+                w = raw / tot if tot > 1e-9 else active_mask / np.sum(active_mask)
+            return {s: float(w[i]) for i, s in enumerate(STREAMS)}
+
         if self.mode == "llm" and llm_weights is not None:
             raw = np.array(
                 [
@@ -226,6 +242,30 @@ class QPPRouter:
             )
             tot = float(np.sum(raw))
             w = raw / tot if tot > 1e-9 else np.array([0.40, 0.30, 0.30, 0.0], dtype=np.float64)
+            return {s: float(w[i]) for i, s in enumerate(STREAMS)}
+
+        if self.mode == "llm_4stream":
+            if llm_weights is not None:
+                raw = np.array(
+                    [
+                        max(0.0, float(llm_weights.get("w_sem", 0.25))),
+                        max(0.0, float(llm_weights.get("w_con", 0.25))),
+                        max(0.0, float(llm_weights.get("w_col", 0.25))),
+                        max(0.0, float(llm_weights.get("w_par", 0.25))),
+                    ],
+                    dtype=np.float64,
+                )
+            else:
+                raw = np.array([0.25, 0.25, 0.25, 0.25], dtype=np.float64)
+            if float(np.sum(active_mask)) > 0.0:
+                raw = raw * active_mask
+            tot = float(np.sum(raw))
+            if tot > 1e-9:
+                w = raw / tot
+            elif float(np.sum(active_mask)) > 0.0:
+                w = active_mask / np.sum(active_mask)
+            else:
+                w = self.base_prior / np.sum(self.base_prior)
             return {s: float(w[i]) for i, s in enumerate(STREAMS)}
 
         if float(np.sum(active_mask)) == 0.0:

@@ -27,6 +27,24 @@ from argos_ns.retrieval.neural_cf import (
 
 _MOVIE_MENTION_YEAR_RE = re.compile(r"([A-Z][A-Za-z0-9':&\- ]{1,60}\(\d{4}\))")
 _TOK_RE = re.compile(r"[a-z0-9]+")
+_SUGGESTED_MASK_RE = re.compile(r"[\[@]suggested_movie\]?", re.IGNORECASE)
+_STRATEGY_TAG_RE = re.compile(r"<[a-z_]+>\s*", re.IGNORECASE)
+
+
+def strip_target_turn_causal(dialog_turns: Sequence[str]) -> List[str]:
+    """Strict Causal History-Only CRS preprocessing:
+    Drops the masked recommender target turn (@SUGGESTED_MOVIE / [SUGGESTED_MOVIE])
+    and any subsequent turns, plus strips dataset-specific strategy tags (<...>).
+    Guarantees zero future-turn / cloze leakage during both train CF fitting and test eval.
+    """
+    kept: List[str] = []
+    for turn in dialog_turns:
+        if _SUGGESTED_MASK_RE.search(turn):
+            break
+        cleaned = _STRATEGY_TAG_RE.sub("", turn).strip()
+        if cleaned:
+            kept.append(cleaned)
+    return kept
 _DIALOG_STOPWORDS = frozenset(
     {
         "i", "a", "the", "to", "and", "of", "is", "it", "in", "you", "that", "have", "for",
@@ -105,6 +123,7 @@ class CollaborativeRetriever:
         precomputed_last_emb: Optional[np.ndarray] = None,
         fit_neural_cf: bool = True,
         seed: int = 42,
+        causal: bool = True,
     ) -> Dict[str, Any]:
         """Build zero-leakage multi-granularity collaborative indices strictly from train split.
 
@@ -153,7 +172,8 @@ class CollaborativeRetriever:
         known_titles_set = set(self.kg.by_canonical_title.keys())
 
         for rec in records:
-            dialog_turns = rec.get("dialog", [])
+            raw_turns = rec.get("dialog", [])
+            dialog_turns = strip_target_turn_causal(raw_turns) if causal else list(raw_turns)
             raw_target = rec.get("target", "")
             targets = [raw_target] if isinstance(raw_target, str) else list(raw_target)
 
@@ -163,10 +183,14 @@ class CollaborativeRetriever:
 
             full_text = " ".join(dialog_turns)
             seed_indices = _extract_dialog_seed_indices(
-                self.kg, self._mid2idx, known_titles_set, full_text, rec.get("liked_movies", ())
+                self.kg,
+                self._mid2idx,
+                known_titles_set,
+                full_text,
+                () if causal else rec.get("liked_movies", ()),
             )
 
-            # Index for Dialogue-kNN CF & Dual-Space SBProjector (strictly train dialog -> train target)
+            # Index for Dialogue-kNN CF & Dual-Space SBProjector (strictly causal train dialog -> train target)
             if target_ids:
                 primary_tid = sorted(target_ids)[0]
                 toks = self._tokenize_dialog(full_text)
@@ -225,7 +249,7 @@ class CollaborativeRetriever:
                 cdir = Path(cache_dir)
                 cdir.mkdir(parents=True, exist_ok=True)
                 tag = hashlib.md5(
-                    f"dlg:{self.kg.dataset_name}:{n_dlg}:{exclude_tail_n}".encode()
+                    f"dlg:{self.kg.dataset_name}:{n_dlg}:{exclude_tail_n}:c{int(causal)}".encode()
                 ).hexdigest()[:12]
                 cpath = cdir / f"dlg_emb_{self.kg.dataset_name}_{tag}.npy"
             if cpath and cpath.exists():
@@ -252,7 +276,7 @@ class CollaborativeRetriever:
                 cdir = Path(cache_dir)
                 cdir.mkdir(parents=True, exist_ok=True)
                 tag_l = hashlib.md5(
-                    f"dlglast:{self.kg.dataset_name}:{n_dlg}:{exclude_tail_n}".encode()
+                    f"dlglast:{self.kg.dataset_name}:{n_dlg}:{exclude_tail_n}:c{int(causal)}".encode()
                 ).hexdigest()[:12]
                 cpath_last = cdir / f"dlg_last_emb_{self.kg.dataset_name}_{tag_l}.npy"
             if cpath_last and cpath_last.exists():
@@ -305,7 +329,7 @@ class CollaborativeRetriever:
                     dlg_texts=dlg_texts_for_dense,
                     tgt_indices=sb_tgt_indices,
                     cache_dir=cache_dir,
-                    tag_extra=f"excl{exclude_tail_n}",
+                    tag_extra=f"excl{exclude_tail_n}_c{int(causal)}",
                     seed=seed,
                 )
                 if sb.is_fitted:

@@ -609,6 +609,307 @@ def build_crs_hardconst_benchmark(
     return queries, scenarios
 
 
+def build_crs_hardconst_natural(
+    kg: KnowledgeGraphEngine,
+    seed: int = 1042,
+    tau: int = 3,
+    target_counts: Optional[Dict[str, int]] = None,
+) -> List[HardConstQuery]:
+    """Held-out Paraphrased & Priority-Reversed CRS-HardConst-Natural Benchmark (default 200 queries).
+
+    Designed explicitly to rule out prompt-to-template overfitting:
+      1. Uses diverse, natural conversational paraphrases disjoint from C1..C6 templates.
+      2. Reverses default field-to-priority mappings (e.g., ACTOR=CORE with DIRECTOR/GENRE=SOFT;
+         YEAR=CORE with GENRE=SOFT; IMDB=CORE with GENRE=OPTIONAL) guided purely by user phrasing.
+    """
+    rng = random.Random(seed)
+    relaxer = ExactKGRelaxationEngine(kg=kg, min_candidates_tau=tau)
+
+    counts = target_counts or {
+        "N1_conjunctive_paraphrased": 35,
+        "N2_exclusion_paraphrased": 35,
+        "N3_multihop_paraphrased": 30,
+        "N4_priority_reversed": 40,
+        "N5_entity_conflict_paraphrased": 35,
+        "N6_core_infeasible_paraphrased": 25,
+    }
+
+    major_genres = sorted([g for g, s in kg.by_genre.items() if len(s) >= 250])
+    top_directors = sorted(
+        [d for d, s in kg.by_director.items() if len(s) >= 5],
+        key=lambda d: (-len(kg.by_director[d]), d),
+    )[:120]
+    top_actors = sorted(
+        [a for a, s in kg.by_actor.items() if len(s) >= 8],
+        key=lambda a: (-len(kg.by_actor[a]), a),
+    )[:180]
+    top_countries = sorted(
+        [c for c, s in kg.by_country.items() if len(s) >= 80],
+        key=lambda c: (-len(kg.by_country[c]), c),
+    )[:15]
+
+    queries: List[HardConstQuery] = []
+    seen_sigs: set = set()
+
+    def _sig(cs: List[SymbolicConstraint]) -> Tuple:
+        return tuple(sorted(c.normalized_tuple() for c in cs))
+
+    # N1: Paraphrased conjunctive queries with varied priorities (including CORE year/rating)
+    n1 = 0
+    attempts = 0
+    while n1 < counts["N1_conjunctive_paraphrased"] and attempts < 5000:
+        attempts += 1
+        g1, g2 = rng.sample(major_genres, 2)
+        yr_lo = rng.choice([1992, 1998, 2002, 2008, 2011])
+        yr_hi = yr_lo + rng.choice([12, 16, 22])
+        min_r = rng.choice([6.6, 7.0, 7.3])
+        max_rt = rng.choice([115, 125, 140])
+        year_is_core = rng.random() < 0.45
+        cs = [
+            SymbolicConstraint(SymbolicField.GENRE, SymbolicOp.ALL, (g1, g2), PriorityTier.CORE, f"Both {g1} and {g2}"),
+            SymbolicConstraint(
+                SymbolicField.YEAR,
+                SymbolicOp.BETWEEN,
+                (yr_lo, yr_hi),
+                PriorityTier.CORE if year_is_core else PriorityTier.SOFT,
+                f"Year in [{yr_lo}, {yr_hi}]",
+            ),
+            SymbolicConstraint(SymbolicField.IMDB_RATING, SymbolicOp.GTE, min_r, PriorityTier.SOFT, f"IMDb >= {min_r}"),
+            SymbolicConstraint(SymbolicField.RUNTIME, SymbolicOp.LTE, max_rt, PriorityTier.OPTIONAL, f"Runtime <= {max_rt}m"),
+        ]
+        if top_countries and rng.random() < 0.35:
+            ctry = rng.choice(top_countries[:8])
+            cs.append(SymbolicConstraint(SymbolicField.COUNTRY, SymbolicOp.IN, (ctry,), PriorityTier.OPTIONAL, f"Country {ctry}"))
+        if _sig(cs) in seen_sigs:
+            continue
+        exact = evaluate_constraint_conjunction(kg, cs)
+        if tau <= len(exact) <= 250:
+            seen_sigs.add(_sig(cs))
+            n1 += 1
+            ctry_bit = f" If possible, something produced in {cs[-1].value[0].title()}." if len(cs) == 5 else ""
+            if year_is_core:
+                templates = [
+                    f"USER: Tonight I'm hunting for a blend of {g1} and {g2}. It strictly has to be from the {yr_lo}-{yr_hi} window (non-negotiable). Aim for IMDb {min_r}+ and ideally keep it shorter than {max_rt} minutes.{ctry_bit}",
+                    f"USER: Could you suggest a title that crosses {g1} with {g2}? One hard requirement: release year must fall strictly between {yr_lo} and {yr_hi}. A score of {min_r} or above on IMDb would be nice, and preferably under {max_rt} min.{ctry_bit}",
+                ]
+            else:
+                templates = [
+                    f"USER: Can you recommend something combining both {g1} and {g2}? Around {yr_lo} to {yr_hi} with at least a {min_r} IMDb score, and ideally running no longer than {max_rt} minutes.{ctry_bit}",
+                    f"USER: My partner and I want a {g1}-{g2} hybrid—maybe from {yr_lo}-{yr_hi}, scoring {min_r}+ on IMDb, and if possible under {max_rt} minutes.{ctry_bit}",
+                ]
+            utt = rng.choice(templates)
+            queries.append(_pack_query(kg, relaxer, f"N1_{n1:03d}", "N1_conjunctive_paraphrased", utt, cs, tau=tau))
+
+    # N2: Paraphrased exclusions & family-safety ceilings
+    n2 = 0
+    attempts = 0
+    while n2 < counts["N2_exclusion_paraphrased"] and attempts < 5000:
+        attempts += 1
+        g_want = rng.choice(major_genres)
+        g_excl = rng.choice([g for g in major_genres if g != g_want])
+        yr_lo = rng.choice([1996, 2001, 2006, 2011])
+        min_r = rng.choice([6.6, 7.1, 7.4])
+        use_mpaa = rng.random() < 0.60
+        cs = [
+            SymbolicConstraint(SymbolicField.GENRE, SymbolicOp.IN, (g_want,), PriorityTier.CORE, f"Genre {g_want}"),
+            SymbolicConstraint(SymbolicField.GENRE, SymbolicOp.NOT_IN, (g_excl,), PriorityTier.CORE, f"Exclude {g_excl}"),
+            SymbolicConstraint(SymbolicField.YEAR, SymbolicOp.GTE, yr_lo, PriorityTier.SOFT, f"Year >= {yr_lo}"),
+            SymbolicConstraint(SymbolicField.IMDB_RATING, SymbolicOp.GTE, min_r, PriorityTier.SOFT, f"IMDb >= {min_r}"),
+        ]
+        if use_mpaa:
+            max_m = rng.choice(["PG", "PG-13"])
+            cs.append(SymbolicConstraint(SymbolicField.MPAA, SymbolicOp.MAX_MPAA, max_m, PriorityTier.CORE, f"MPAA <= {max_m}"))
+        if _sig(cs) in seen_sigs:
+            continue
+        exact = evaluate_constraint_conjunction(kg, cs)
+        if tau <= len(exact) <= 600:
+            seen_sigs.add(_sig(cs))
+            n2 += 1
+            if use_mpaa:
+                m_val = cs[-1].value
+                m_phrase = rng.choice([
+                    f" Kids are watching so nothing rated higher than {m_val}.",
+                    f" Please keep the rating at {m_val} or lower for a family night.",
+                ])
+            else:
+                m_phrase = ""
+            utt = rng.choice([
+                f"USER: Pick a solid {g_want} movie from {yr_lo} onward (IMDb {min_r}+), and please steer completely clear of any {g_excl}.{m_phrase}",
+                f"USER: We're in the mood for {g_want}—skip anything tagged {g_excl}! Ideally {yr_lo} or newer with at least a {min_r} IMDb rating.{m_phrase}",
+            ])
+            queries.append(_pack_query(kg, relaxer, f"N2_{n2:03d}", "N2_exclusion_paraphrased", utt, cs, tau=tau))
+
+    # N3: Paraphrased 2-hop KG relational queries (zero verbatim "actors who worked with director X")
+    n3 = 0
+    attempts = 0
+    while n3 < counts["N3_multihop_paraphrased"] and attempts < 5000:
+        attempts += 1
+        use_dir = rng.random() < 0.55
+        if use_dir and top_directors:
+            seed_ent = rng.choice(top_directors)
+            c_hop = SymbolicConstraint(
+                SymbolicField.DIRECTOR,
+                SymbolicOp.HOP2_COLLAB,
+                (seed_ent,),
+                PriorityTier.CORE,
+                f"Collaborator circle of director {seed_ent.title()}",
+            )
+            hop_phrase = rng.choice([
+                f"featuring cast members from director {seed_ent.title()}'s filmography",
+                f"connected to performers who have acted in a {seed_ent.title()} directed film",
+            ])
+        else:
+            seed_ent = rng.choice(top_actors)
+            c_hop = SymbolicConstraint(
+                SymbolicField.ACTOR,
+                SymbolicOp.HOP2_COLLAB,
+                (seed_ent,),
+                PriorityTier.CORE,
+                f"Collaborator circle of actor {seed_ent.title()}",
+            )
+            hop_phrase = rng.choice([
+                f"involving filmmakers or screen partners who shared a set with {seed_ent.title()}",
+                f"from the creative circle of co-stars and directors connected to {seed_ent.title()}",
+            ])
+        g_want = rng.choice(major_genres)
+        min_r = rng.choice([6.8, 7.1, 7.4])
+        yr_lo = rng.choice([1996, 2002, 2008])
+        cs = [
+            c_hop,
+            SymbolicConstraint(SymbolicField.GENRE, SymbolicOp.IN, (g_want,), PriorityTier.CORE, f"Genre {g_want}"),
+            SymbolicConstraint(SymbolicField.IMDB_RATING, SymbolicOp.GTE, min_r, PriorityTier.SOFT, f"IMDb >= {min_r}"),
+            SymbolicConstraint(SymbolicField.YEAR, SymbolicOp.GTE, yr_lo, PriorityTier.SOFT, f"Year >= {yr_lo}"),
+        ]
+        if _sig(cs) in seen_sigs:
+            continue
+        exact = evaluate_constraint_conjunction(kg, cs)
+        if tau <= len(exact) <= 400:
+            seen_sigs.add(_sig(cs))
+            n3 += 1
+            utt = (
+                f"USER: I'd love a {g_want} film {hop_phrase}. "
+                f"Something from {yr_lo} or later with an IMDb rating of at least {min_r} would be great."
+            )
+            queries.append(_pack_query(kg, relaxer, f"N3_{n3:03d}", "N3_multihop_paraphrased", utt, cs, tau=tau))
+
+    # N4: Priority-Reversed Over-Constrained Queries (ACTOR=CORE + DIRECTOR/GENRE=SOFT, or YEAR=CORE + GENRE=SOFT!)
+    n4 = 0
+    attempts = 0
+    while n4 < counts["N4_priority_reversed"] and attempts < 8000:
+        attempts += 1
+        submode = rng.choice(["actor_core_dir_soft", "year_core_genre_soft"])
+        if submode == "actor_core_dir_soft" and top_actors and top_directors:
+            a = rng.choice(top_actors[:90])
+            a_films = [kg.movies[m] for m in kg.by_actor[a] if kg.movies[m].year is not None]
+            if len(a_films) < tau:
+                continue
+            d = rng.choice(top_directors[:80])
+            tight_r = rng.choice([8.1, 8.4, 8.7])
+            cs = [
+                SymbolicConstraint(SymbolicField.ACTOR, SymbolicOp.IN, (a,), PriorityTier.CORE, f"Must star {a.title()}"),
+                SymbolicConstraint(SymbolicField.DIRECTOR, SymbolicOp.IN, (d,), PriorityTier.SOFT, f"Preferably directed by {d.title()}"),
+                SymbolicConstraint(SymbolicField.IMDB_RATING, SymbolicOp.GTE, tight_r, PriorityTier.OPTIONAL, f"Ideally IMDb >= {tight_r}"),
+            ]
+            utt = rng.choice([
+                f"USER: One absolute requirement: the movie MUST star {a.title()} (strictly non-negotiable). If possible, I'd prefer something directed by {d.title()} and ideally rated at least {tight_r} on IMDb.",
+                f"USER: I strictly insist on watching a film starring {a.title()}. Secondary preferences that can be relaxed: directed by {d.title()}, and ideally IMDb {tight_r}+.",
+            ])
+        else:
+            yr = rng.choice([1994, 1999, 2004, 2009, 2014, 2017])
+            g1, g2 = rng.sample(major_genres, 2)
+            tight_r = rng.choice([8.2, 8.5, 8.8])
+            tight_rt = rng.choice([82, 88])
+            cs = [
+                SymbolicConstraint(SymbolicField.YEAR, SymbolicOp.EQ, yr, PriorityTier.CORE, f"Strictly released in {yr}"),
+                SymbolicConstraint(SymbolicField.GENRE, SymbolicOp.ALL, (g1, g2), PriorityTier.SOFT, f"Preferably {g1} and {g2}"),
+                SymbolicConstraint(SymbolicField.IMDB_RATING, SymbolicOp.GTE, tight_r, PriorityTier.SOFT, f"IMDb >= {tight_r}"),
+                SymbolicConstraint(SymbolicField.RUNTIME, SymbolicOp.LTE, tight_rt, PriorityTier.OPTIONAL, f"Ideally under {tight_rt}m"),
+            ]
+            utt = rng.choice([
+                f"USER: For a themed marathon, the release year MUST be strictly {yr} (non-negotiable!). Beyond that, I'd prefer a {g1} and {g2} mix with IMDb {tight_r}+ and ideally under {tight_rt} minutes.",
+                f"USER: Only films released specifically in {yr} are acceptable—that year is a strict must. Soft preferences: {g1} combined with {g2}, IMDb at least {tight_r}, ideally shorter than {tight_rt} minutes.",
+            ])
+
+        if _sig(cs) in seen_sigs:
+            continue
+        exact = evaluate_constraint_conjunction(kg, cs)
+        cores = [c for c in cs if c.priority == PriorityTier.CORE]
+        if len(exact) < tau and len(evaluate_constraint_conjunction(kg, cores)) >= tau:
+            rel = relaxer.relax(cs, tau=tau)
+            if rel.status == "relaxed_optimal" and rel.total_cost > 0:
+                seen_sigs.add(_sig(cs))
+                n4 += 1
+                queries.append(_pack_query(kg, relaxer, f"N4_{n4:03d}", "N4_priority_reversed", utt, cs, tau=tau))
+
+    # N5: Paraphrased multi-entity conflict (no literal "starring BOTH X and Y" wording)
+    n5 = 0
+    attempts = 0
+    while n5 < counts["N5_entity_conflict_paraphrased"] and attempts < 8000:
+        attempts += 1
+        a1, a2 = rng.sample(top_actors[:120], 2)
+        g_want = rng.choice(major_genres[:10])
+        yr_lo = rng.choice([2000, 2006, 2012])
+        min_r = rng.choice([6.9, 7.3, 7.6])
+        cs = [
+            SymbolicConstraint(SymbolicField.GENRE, SymbolicOp.IN, (g_want,), PriorityTier.CORE, f"Must be {g_want}"),
+            SymbolicConstraint(SymbolicField.ACTOR, SymbolicOp.ALL, (a1, a2), PriorityTier.SOFT, f"Co-starring {a1.title()} and {a2.title()}"),
+            SymbolicConstraint(SymbolicField.YEAR, SymbolicOp.GTE, yr_lo, PriorityTier.SOFT, f"Year >= {yr_lo}"),
+            SymbolicConstraint(SymbolicField.IMDB_RATING, SymbolicOp.GTE, min_r, PriorityTier.OPTIONAL, f"Ideally IMDb >= {min_r}"),
+        ]
+        if _sig(cs) in seen_sigs:
+            continue
+        if len(evaluate_constraint_conjunction(kg, cs)) < tau:
+            rel = relaxer.relax(cs, tau=tau)
+            if rel.status == "relaxed_optimal" and rel.total_cost > 0:
+                seen_sigs.add(_sig(cs))
+                n5 += 1
+                utt = rng.choice([
+                    f"USER: I definitely need a {g_want} flick. Do you know anything where {a1.title()} shares the screen with {a2.title()}, from {yr_lo} onward, ideally rated {min_r}+ on IMDb?",
+                    f"USER: Looking for a strict {g_want} pick—bonus if {a1.title()} and {a2.title()} appear together in the cast, released {yr_lo} or later, and preferably with an IMDb score of {min_r} or more.",
+                ])
+                queries.append(_pack_query(kg, relaxer, f"N5_{n5:03d}", "N5_entity_conflict_paraphrased", utt, cs, tau=tau))
+
+    # N6: Paraphrased Core-Infeasible conflicts (including actor+genre and MPAA+genre)
+    n6 = 0
+    attempts = 0
+    while n6 < counts["N6_core_infeasible_paraphrased"] and attempts < 6000:
+        attempts += 1
+        if rng.random() < 0.5 and top_actors:
+            a = rng.choice(top_actors[:80])
+            g_conflict = rng.choice(major_genres)
+            cs = [
+                SymbolicConstraint(SymbolicField.ACTOR, SymbolicOp.IN, (a,), PriorityTier.CORE, f"Strictly stars {a.title()}"),
+                SymbolicConstraint(SymbolicField.GENRE, SymbolicOp.IN, (g_conflict,), PriorityTier.CORE, f"Strictly {g_conflict}"),
+                SymbolicConstraint(SymbolicField.MPAA, SymbolicOp.MAX_MPAA, "G", PriorityTier.CORE, "Strictly G-rated"),
+                SymbolicConstraint(SymbolicField.YEAR, SymbolicOp.GTE, 2005, PriorityTier.SOFT, "Year >= 2005"),
+            ]
+            utt = (
+                f"USER: Every one of these three rules is completely non-negotiable: it must star {a.title()}, "
+                f"must be a {g_conflict} film, and must be strictly G-rated for young children. Preferably from 2005 or newer."
+            )
+        else:
+            d = rng.choice(top_directors[:80])
+            g_conflict = rng.choice(major_genres)
+            cs = [
+                SymbolicConstraint(SymbolicField.DIRECTOR, SymbolicOp.IN, (d,), PriorityTier.CORE, f"Strictly directed by {d.title()}"),
+                SymbolicConstraint(SymbolicField.GENRE, SymbolicOp.IN, (g_conflict,), PriorityTier.CORE, f"Strictly {g_conflict}"),
+                SymbolicConstraint(SymbolicField.IMDB_RATING, SymbolicOp.GTE, 7.2, PriorityTier.SOFT, "IMDb >= 7.2"),
+            ]
+            utt = (
+                f"USER: Two hard requirements I cannot compromise on: it must have {d.title()} in the director's chair "
+                f"AND it must strictly belong to the {g_conflict} genre. Ideally rated at least 7.2 on IMDb."
+            )
+        if _sig(cs) in seen_sigs:
+            continue
+        cores = [c for c in cs if c.priority == PriorityTier.CORE]
+        if len(evaluate_constraint_conjunction(kg, cores)) < tau:
+            seen_sigs.add(_sig(cs))
+            n6 += 1
+            queries.append(_pack_query(kg, relaxer, f"N6_{n6:03d}", "N6_core_infeasible_paraphrased", utt, cs, tau=tau))
+
+    return queries
+
+
 def save_benchmark(
     queries: Sequence[HardConstQuery],
     scenarios: Sequence[MultiTurnScenario],

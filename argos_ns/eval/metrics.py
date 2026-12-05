@@ -7,8 +7,9 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
 import numpy as np
 
-from argos_ns.constraints.models import PriorityTier, SymbolicConstraint, SymbolicOp
-from argos_ns.constraints.verifier import evaluate_constraint_conjunction
+from argos_ns.constraints.models import PRIORITY_WEIGHTS, PriorityTier, SymbolicConstraint, SymbolicOp
+from argos_ns.constraints.relaxation import build_relaxation_lattice
+from argos_ns.constraints.verifier import evaluate_constraint_conjunction, evaluate_symbolic_constraint
 from argos_ns.kg.engine import KnowledgeGraphEngine
 from argos_ns.kg.schema import normalize_title, strip_leading_article
 
@@ -130,6 +131,59 @@ def aggregate_ranking_records(
     return summary
 
 
+def compute_external_gold_relaxation_cost(
+    kg: KnowledgeGraphEngine,
+    recommended_ids: Sequence[str],
+    gold_constraints: Sequence[SymbolicConstraint],
+    tau: int = 3,
+    eval_k: int = 5,
+    alpha_opt: Optional[float] = None,
+) -> float:
+    """Compute External Gold-Evaluated Relaxation Cost J_ext(R_K; C_gold) strictly from
+    the returned Top-K movies against the gold constraints C_gold.
+
+    Mathematical Guarantee:
+      Let S be the deduplicated in-catalog Top-K items (|S| >= tau) satisfying all gold CORE constraints.
+      For each gold constraint c_j, l_j*(S) = min{l in L(c_j) : S subseteq M_G(c_j^(l))}.
+      Since S subseteq intersect_j M_G(c_j^(l_j*(S))), the induced relaxation vector l*(S) is
+      FEASIBLE with cardinality >= |S| >= tau. Therefore J_ext(S; C_gold) >= J*(C_gold) ALWAYS,
+      making negative optimality gaps mathematically impossible even when an E2E LLM omits soft constraints.
+    """
+    dedup_topk: List[str] = []
+    seen: Set[str] = set()
+    for mid in recommended_ids[:eval_k]:
+        if mid in kg.movies and mid not in seen:
+            seen.add(mid)
+            dedup_topk.append(mid)
+    if len(dedup_topk) < tau:
+        return float("nan")
+
+    topk_set = set(dedup_topk)
+    cores = [c for c in gold_constraints if c.priority == PriorityTier.CORE]
+    if cores:
+        core_sat = evaluate_constraint_conjunction(kg, cores)
+        if not topk_set.issubset(core_sat):
+            return float("nan")
+
+    w_map = dict(PRIORITY_WEIGHTS)
+    if alpha_opt is not None:
+        w_map[PriorityTier.OPTIONAL] = float(alpha_opt)
+
+    total_cost = 0.0
+    for c in gold_constraints:
+        if c.priority == PriorityTier.CORE or c.op == SymbolicOp.DROP:
+            continue
+        lat = build_relaxation_lattice(kg, c, priority_weights=w_map)
+        matched_cost = lat[-1].weighted_cost
+        for opt in lat:
+            sat = evaluate_symbolic_constraint(kg, opt.constraint)
+            if topk_set.issubset(sat):
+                matched_cost = opt.weighted_cost
+                break
+        total_cost += matched_cost
+    return float(total_cost)
+
+
 def evaluate_hardconst_record(
     kg: KnowledgeGraphEngine,
     recommended_ids: Sequence[str],
@@ -141,11 +195,19 @@ def evaluate_hardconst_record(
     relax_status: Optional[str] = None,
     eval_k: int = 5,
     tau: int = 3,
+    alpha_opt: Optional[float] = None,
 ) -> Dict[str, float]:
     """Deterministic constraint-compliance evaluation on a single CRS-HardConst query."""
-    topk = [mid for mid in recommended_ids[:eval_k] if mid in kg.movies]
-    ooc_count = sum(1 for mid in recommended_ids[:eval_k] if mid not in kg.movies)
-    ooc_rate = (ooc_count / len(recommended_ids[:eval_k])) if recommended_ids[:eval_k] else 0.0
+    # Deduplicate recommended IDs while preserving rank order
+    raw_topk = list(recommended_ids[:eval_k])
+    topk: List[str] = []
+    seen_ids: Set[str] = set()
+    for mid in raw_topk:
+        if mid in kg.movies and mid not in seen_ids:
+            seen_ids.add(mid)
+            topk.append(mid)
+    ooc_count = sum(1 for mid in raw_topk if mid not in kg.movies)
+    ooc_rate = (ooc_count / len(raw_topk)) if raw_topk else 0.0
 
     # Exact full constraint satisfaction
     exact_sat = evaluate_constraint_conjunction(kg, gold_constraints)
@@ -163,37 +225,48 @@ def evaluate_hardconst_record(
         # On provably core-infeasible queries, returning 0 violating items preserves core!
         core_preserved = 1.0 if not is_core_feasible else 0.0
 
-    # Zero-result recovery on over-constrained relaxable queries (!is_satisfiable and is_core_feasible)
+    # Zero-result recovery on over-constrained relaxable queries (!is_satisfiable and is_core_feasible):
+    # Strict Core-Safe ZRR requires >= tau distinct returned items with ZERO core violations in Top-K!
     zrr = 0.0
+    zrr_any_core3 = 0.0
     if (not is_satisfiable) and is_core_feasible:
         valid_core_returned = sum(1 for mid in topk if mid in core_sat)
-        zrr = 1.0 if valid_core_returned >= tau else 0.0
+        zrr = 1.0 if (len(topk) >= tau and core_preserved == 1.0) else 0.0
+        zrr_any_core3 = 1.0 if valid_core_returned >= tau else 0.0
 
     # Core-infeasibility detection on C6 (!is_core_feasible)
     infeasible_handled = 0.0
     if not is_core_feasible:
-        # Handled properly if zero core-violating movies are returned (or status flagged infeasible_core)
         infeasible_handled = 1.0 if core_preserved == 1.0 else 0.0
 
-    # Relaxation cost & optimality gap: defined ONLY on relaxable over-constrained queries
-    # where the method actually performed valid relaxation achieving core-valid recovery!
+    # External Gold-Evaluated Relaxation Cost & Non-Negative Optimality Gap (fixes P0-5!)
     is_relaxable = (not is_satisfiable) and is_core_feasible
-    valid_reported = (
-        is_relaxable
-        and relax_status == "relaxed_optimal"
-        and zrr == 1.0
-        and reported_relax_cost is not None
-        and math.isfinite(float(reported_relax_cost))
-        and float(reported_relax_cost) >= 0.0
-    )
-    cost_val = float(reported_relax_cost) if valid_reported else float("nan")
-    opt_gap = (cost_val - optimal_relax_cost) if (valid_reported and optimal_relax_cost >= 0.0) else float("nan")
+    if is_relaxable and zrr == 1.0:
+        ext_cost = compute_external_gold_relaxation_cost(
+            kg=kg,
+            recommended_ids=topk,
+            gold_constraints=gold_constraints,
+            tau=tau,
+            eval_k=eval_k,
+            alpha_opt=alpha_opt,
+        )
+        if math.isfinite(ext_cost) and optimal_relax_cost >= 0.0:
+            raw_gap = ext_cost - optimal_relax_cost
+            # Clamp only tiny float representation noise (< 1e-7); mathematically guaranteed >= 0
+            opt_gap = 0.0 if (-1e-7 < raw_gap < 0.0) else raw_gap
+        else:
+            opt_gap = float("nan")
+        cost_val = ext_cost
+    else:
+        cost_val = float("nan")
+        opt_gap = float("nan")
 
     return {
         "full_csr": float(full_csr),
         "core_item_rate": float(core_item_rate),
         "core_preserved": float(core_preserved),
         "zrr": float(zrr),
+        "zrr_any_core3": float(zrr_any_core3),
         "infeasible_handled": float(infeasible_handled),
         "ooc_rate": float(ooc_rate),
         "returned_count": float(len(topk)),
@@ -203,28 +276,37 @@ def evaluate_hardconst_record(
 
 
 def aggregate_hardconst_records(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Aggregate CRS-HardConst metrics globally and broken down by category C1..C6."""
+    """Aggregate CRS-HardConst metrics globally and broken down by category."""
     if not records:
         return {"count": 0}
 
     sat_recs = [r for r in records if r["is_satisfiable"]]
     relax_recs = [r for r in records if (not r["is_satisfiable"]) and r["is_core_feasible"]]
     infeas_recs = [r for r in records if not r["is_core_feasible"]]
+    trig_relax_recs = [
+        r for r in relax_recs if r.get("relaxation_status") not in (None, "none", "already_satisfied")
+    ]
 
     def _mean(sub: Sequence[Dict[str, Any]], key: str) -> Optional[float]:
-        vals = [float(r["metrics"][key]) for r in sub if math.isfinite(float(r["metrics"][key]))]
+        vals = [float(r["metrics"][key]) for r in sub if key in r["metrics"] and math.isfinite(float(r["metrics"][key]))]
         return round(float(np.mean(vals)), 5) if vals else None
+
+    valid_cost_n = sum(
+        1 for r in relax_recs if math.isfinite(float(r["metrics"].get("relax_cost", float("nan"))))
+    )
 
     summary: Dict[str, Any] = {
         "count": len(records),
         "satisfiable_count": len(sat_recs),
         "relaxable_count": len(relax_recs),
         "infeasible_count": len(infeas_recs),
+        "overconstrained_valid_cost_count": valid_cost_n,
         # Headline reliability metrics
         "satisfiable_full_csr": _mean(sat_recs, "full_csr"),
         "overall_core_preserved_rate": _mean(records, "core_preserved"),
         "overall_core_item_rate": _mean(records, "core_item_rate"),
         "overconstrained_zrr": _mean(relax_recs, "zrr"),
+        "overconstrained_zrr_any_core3": _mean(relax_recs, "zrr_any_core3"),
         "overconstrained_mean_relax_cost": _mean(relax_recs, "relax_cost"),
         "overconstrained_mean_opt_gap": _mean(relax_recs, "optimality_gap"),
         "core_infeasible_handled_rate": _mean(infeas_recs, "infeasible_handled"),
@@ -235,6 +317,12 @@ def aggregate_hardconst_records(records: Sequence[Dict[str, Any]]) -> Dict[str, 
         )
         if relax_recs
         else 0.0,
+        "relax_latency_triggered_mean_ms": round(
+            float(np.mean([float(r.get("stage_latencies_ms", {}).get("relaxation", 0.0)) for r in trig_relax_recs])), 3
+        )
+        if trig_relax_recs
+        else 0.0,
+        "relax_triggered_count": len(trig_relax_recs),
         "by_category": {},
     }
 

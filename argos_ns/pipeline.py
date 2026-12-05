@@ -23,6 +23,8 @@ from argos_ns.constraints.models import (
 )
 from argos_ns.constraints.relaxation import (
     ExactKGRelaxationEngine,
+    FastDiagLatticeRelaxationEngine,
+    GreedyLatticeRelaxationEngine,
     StaticSequentialRelaxationEngine,
 )
 from argos_ns.constraints.verifier import (
@@ -42,8 +44,10 @@ class PipelineConfig:
     """Declarative ablation/baseline switchboard (every run logs this exact config)."""
 
     name: str = "argos_ns"
-    router_mode: str = "qpp_zeroshot"       # fixed | llm | qpp_zeroshot | qpp_calibrated
+    router_mode: str = "qpp_zeroshot"       # fixed | llm | static_4stream | static_4stream_nomask | llm_4stream | qpp_zeroshot | qpp_calibrated
     use_multi_query: bool = True
+    enable_semantic: bool = True            # False for pure collaborative baseline (col_only)
+    skip_llm_profiler: bool = False         # True for zero-LLM-call collaborative baseline (col_only)
     enable_collab: bool = True
     enable_dialogue_knn: bool = True        # Conversation-level train-only Dialogue-kNN CF
     enable_sb_projector: bool = True        # Dual-space Semantic-Behavioral Projector + Closed-Form EASE^R
@@ -51,9 +55,10 @@ class PipelineConfig:
     enable_signal_rerank: bool = True       # Provenance evidence badges + in-context train exemplars
     verifier_mode: str = "neuro_symbolic"   # none | pure_llm | symbolic_only | neuro_symbolic
     tier_gated_verifier: bool = True        # True: hard-verify binding constraints, soft-preserve casual single hints
-    relaxation_mode: str = "exact_bnb"      # none | pure_llm | static_macs | exact_bnb
+    relaxation_mode: str = "exact_bnb"      # none | pure_llm | static_macs | greedy_lattice | fastdiag_lattice | exact_bnb
     reranker_mode: str = "generative_refine"  # none | stage1_only | llm_only | decoupled | generative_refine
     min_valid_tau: int = 3
+    alpha_opt: float = 0.35
     n_per_stream: int = 150
     pool_size: int = 300
     top_k: int = 50
@@ -64,6 +69,8 @@ class PipelineConfig:
             "name": self.name,
             "router_mode": self.router_mode,
             "use_multi_query": self.use_multi_query,
+            "enable_semantic": self.enable_semantic,
+            "skip_llm_profiler": self.skip_llm_profiler,
             "enable_collab": self.enable_collab,
             "enable_dialogue_knn": self.enable_dialogue_knn,
             "enable_sb_projector": self.enable_sb_projector,
@@ -74,6 +81,7 @@ class PipelineConfig:
             "relaxation_mode": self.relaxation_mode,
             "reranker_mode": self.reranker_mode,
             "min_valid_tau": self.min_valid_tau,
+            "alpha_opt": self.alpha_opt,
             "n_per_stream": self.n_per_stream,
             "pool_size": self.pool_size,
             "top_k": self.top_k,
@@ -217,6 +225,103 @@ PRESET_CONFIGS: Dict[str, PipelineConfig] = {
     "ablation_stage1_only": PipelineConfig(
         name="ablation_stage1_only",
         reranker_mode="stage1_only",
+    ),
+    # ------------------------------------------------------------------
+    # Unconfounded Retriever-Matched Baselines & Clean 4-Stream Ablations
+    # ------------------------------------------------------------------
+    "col_only": PipelineConfig(
+        name="col_only",
+        router_mode="static_4stream",
+        use_multi_query=False,
+        enable_semantic=False,
+        skip_llm_profiler=True,
+        enable_collab=True,
+        enable_dialogue_knn=True,
+        enable_sb_projector=True,
+        enable_parametric=False,
+        enable_signal_rerank=False,
+        verifier_mode="none",
+        tier_gated_verifier=False,
+        relaxation_mode="none",
+        reranker_mode="none",
+    ),
+    "static_hybrid_cf": PipelineConfig(
+        name="static_hybrid_cf",
+        router_mode="static_4stream",
+        use_multi_query=True,
+        enable_collab=True,
+        enable_dialogue_knn=True,
+        enable_sb_projector=True,
+        enable_parametric=True,
+        enable_signal_rerank=False,
+        verifier_mode="none",
+        tier_gated_verifier=False,
+        relaxation_mode="none",
+        reranker_mode="llm_only",
+    ),
+    "best_of_3_cf": PipelineConfig(
+        name="best_of_3_cf",
+        router_mode="static_4stream",
+        use_multi_query=True,
+        enable_collab=True,
+        enable_dialogue_knn=True,
+        enable_sb_projector=True,
+        enable_parametric=True,
+        enable_signal_rerank=False,
+        verifier_mode="none",
+        tier_gated_verifier=False,
+        relaxation_mode="none",
+        reranker_mode="llm_only",
+        matched_compute_n=3,
+    ),
+    "argos_v1_cf": PipelineConfig(
+        name="argos_v1_cf",
+        router_mode="llm_4stream",
+        use_multi_query=True,
+        enable_collab=True,
+        enable_dialogue_knn=True,
+        enable_sb_projector=True,
+        enable_parametric=True,
+        enable_signal_rerank=False,
+        verifier_mode="pure_llm",
+        tier_gated_verifier=False,
+        relaxation_mode="pure_llm",
+        reranker_mode="decoupled",
+    ),
+    "macs_style_cf": PipelineConfig(
+        name="macs_style_cf",
+        router_mode="static_4stream",
+        use_multi_query=True,
+        enable_collab=True,
+        enable_dialogue_knn=True,
+        enable_sb_projector=True,
+        enable_parametric=True,
+        enable_signal_rerank=False,
+        verifier_mode="symbolic_only",
+        tier_gated_verifier=False,
+        relaxation_mode="static_macs",
+        reranker_mode="decoupled",
+    ),
+    "ablation_static_4stream": PipelineConfig(
+        name="ablation_static_4stream",
+        router_mode="static_4stream",
+    ),
+    "ablation_static_4stream_nomask": PipelineConfig(
+        name="ablation_static_4stream_nomask",
+        router_mode="static_4stream_nomask",
+    ),
+    "ablation_llm_weights_4stream": PipelineConfig(
+        name="ablation_llm_weights_4stream",
+        router_mode="llm_4stream",
+    ),
+    # Same-Lattice Relaxation Solver Baselines (exact same lattice L(c_j) as argos_ns)
+    "greedy_lattice": PipelineConfig(
+        name="greedy_lattice",
+        relaxation_mode="greedy_lattice",
+    ),
+    "fastdiag_lattice": PipelineConfig(
+        name="fastdiag_lattice",
+        relaxation_mode="fastdiag_lattice",
     ),
 }
 
@@ -365,8 +470,18 @@ class ARGOSNSPipeline:
         )
 
         # Relaxation solver selection
-        self.exact_relaxer = ExactKGRelaxationEngine(kg=kg, min_candidates_tau=config.min_valid_tau)
-        self.static_relaxer = StaticSequentialRelaxationEngine(kg=kg, min_candidates_tau=config.min_valid_tau)
+        self.exact_relaxer = ExactKGRelaxationEngine(
+            kg=kg, min_candidates_tau=config.min_valid_tau, alpha_opt=config.alpha_opt
+        )
+        self.greedy_relaxer = GreedyLatticeRelaxationEngine(
+            kg=kg, min_candidates_tau=config.min_valid_tau, alpha_opt=config.alpha_opt
+        )
+        self.fastdiag_relaxer = FastDiagLatticeRelaxationEngine(
+            kg=kg, min_candidates_tau=config.min_valid_tau, alpha_opt=config.alpha_opt
+        )
+        self.static_relaxer = StaticSequentialRelaxationEngine(
+            kg=kg, min_candidates_tau=config.min_valid_tau, alpha_opt=config.alpha_opt
+        )
 
     def _compute_allowed_hard_set(
         self,
@@ -375,12 +490,35 @@ class ARGOSNSPipeline:
         active_constraints: ConstraintSet,
         excl_ids: Set[str],
     ) -> Optional[Set[str]]:
-        """Exact feasible KG set M_G(C*) enforced across Stage-6 refinement (Theorem 2)."""
-        if relax_result is not None:
+        """Exact feasible KG set M_G(C*) \\ E_excl enforced across Stage-6 refinement (Theorem 2).
+        Applies strictly to deterministic symbolic/neuro-symbolic verification & lattice relaxation modes.
+        """
+        if self.config.verifier_mode not in ("neuro_symbolic", "symbolic_only"):
+            return None
+        if relax_result is not None and self.config.relaxation_mode in (
+            "exact_bnb",
+            "greedy_lattice",
+            "fastdiag_lattice",
+            "static_macs",
+        ):
             return set(relax_result.matched_ids) - excl_ids
         if ver_report is not None and ver_report.hard_enforced and active_constraints.active_symbolic():
             return set(evaluate_constraint_conjunction(self.kg, active_constraints.active_symbolic())) - excl_ids
         return None
+
+    def _is_hard_guarded(
+        self,
+        ver_report: Optional[VerificationReport],
+        relax_result: Optional[RelaxationResult],
+    ) -> bool:
+        return self.config.verifier_mode in ("neuro_symbolic", "symbolic_only") and (
+            (ver_report is not None and ver_report.hard_enforced)
+            or (
+                relax_result is not None
+                and self.config.relaxation_mode
+                in ("exact_bnb", "greedy_lattice", "fastdiag_lattice", "static_macs")
+            )
+        )
 
     def _fuse_generative_refine(
         self,
@@ -392,8 +530,14 @@ class ARGOSNSPipeline:
         k_out: int,
     ) -> List[str]:
         """Ground Stage-6 Par+ titles strictly onto KG (0% OOC), enforce hard-constraint
-        feasibility M_G(C*) (Theorem 2), and fuse with Stage-1 verified pool via sharp RRF.
+        feasibility M_G(C*) \\ E_excl (Theorem 2), and fuse with Stage-1 verified pool via sharp RRF.
         """
+        safe_verified = [
+            mid
+            for mid in verified_ids
+            if mid not in excl_ids and (allowed_hard_set is None or mid in allowed_hard_set)
+        ]
+
         par_plus_ids: List[str] = []
         seen_p: Set[str] = set()
         for raw_t in raw_par_plus_titles:
@@ -409,12 +553,10 @@ class ARGOSNSPipeline:
             par_plus_ids.append(mid)
 
         if not par_plus_ids:
-            return list(verified_ids[:k_out])
+            return safe_verified[:k_out]
 
         scores: Dict[str, float] = {}
-        for r, mid in enumerate(verified_ids[: max(k_out * 3, 150)], start=1):
-            if allowed_hard_set is not None and mid not in allowed_hard_set:
-                continue
+        for r, mid in enumerate(safe_verified[: max(k_out * 3, 150)], start=1):
             scores[mid] = scores.get(mid, 0.0) + 0.62 / (12.0 + r)
         for r, mid in enumerate(par_plus_ids, start=1):
             scores[mid] = scores.get(mid, 0.0) + 0.38 / (10.0 + r)
@@ -458,7 +600,9 @@ class ARGOSNSPipeline:
         # Stage 1: Intent & Constraint Decomposition (Profiler)
         # ------------------------------------------------------------------
         t0 = time.perf_counter()
-        if precomputed_profile is not None:
+        if self.config.skip_llm_profiler:
+            profile = ProfileOutput(user_preferences=conversation[-300:], semantic_queries=[])
+        elif precomputed_profile is not None:
             profile = precomputed_profile
         else:
             profile = self.llm.profile_conversation(
@@ -489,19 +633,9 @@ class ARGOSNSPipeline:
                 if mids and mids[0] not in excl_ids and mids[0] not in disliked_ids:
                     liked_movies.append(cleaned)
 
-        # Softly discount already-watched movies (unless the final turn follows up on a discussed movie)
+        # Softly discount already-mentioned movies in causal dialogue history
         seen_ids: Set[str] = set(disliked_ids)
-        last_line = conversation.splitlines()[-1] if conversation.splitlines() else ""
-        asking_about_seen = bool(
-            re.search(
-                r"(?:how did you like|did you like|thought of|besides|first of|interesting|loved|liked|favorite|seen|watch(?:ed|ing)?)\b.*[\[@]suggested_movie"
-                r"|[\[@]suggested_movie.*\b(?:interesting|good|great|before|yet|already)",
-                last_line,
-                re.I,
-            )
-        )
-        if explicit_constraints is None and not asking_about_seen:
-            # Only softly discount explicitly tagged watched titles (explicit_liked_movies or inline YYYY mentions)
+        if explicit_constraints is None:
             watched_refs = list(explicit_liked_movies or ()) + inline_year_movies
             for lm in watched_refs:
                 seen_ids.update(self.kg.resolve_title(lm)[:1])
@@ -510,7 +644,7 @@ class ARGOSNSPipeline:
         # Stage 2 & 3: Parallel Multi-Stream Hybrid Retrieval + Dynamic WRRF
         # ------------------------------------------------------------------
         ret_out: HybridRetrievalOutput = self.retriever.retrieve(
-            semantic_queries=profile.semantic_queries or [profile.user_preferences],
+            semantic_queries=profile.semantic_queries or ([profile.user_preferences] if self.config.enable_semantic else []),
             constraints=active_constraints,
             liked_movies=liked_movies,
             llm_weights=profile.llm_weights,
@@ -518,6 +652,7 @@ class ARGOSNSPipeline:
             seen_ids=list(seen_ids),
             dialog_text=conversation,
             use_multi_query=self.config.use_multi_query,
+            enable_semantic=self.config.enable_semantic,
             enable_collab=self.config.enable_collab,
             enable_dialogue_knn=self.config.enable_dialogue_knn,
             enable_sb_projector=self.config.enable_sb_projector,
@@ -594,11 +729,25 @@ class ARGOSNSPipeline:
                 relax_result = self.exact_relaxer.relax(
                     active_constraints.active_symbolic(),
                     tau=self.config.min_valid_tau,
+                    exclude_ids=excl_ids,
+                )
+            elif self.config.relaxation_mode == "greedy_lattice":
+                relax_result = self.greedy_relaxer.relax(
+                    active_constraints.active_symbolic(),
+                    tau=self.config.min_valid_tau,
+                    exclude_ids=excl_ids,
+                )
+            elif self.config.relaxation_mode == "fastdiag_lattice":
+                relax_result = self.fastdiag_relaxer.relax(
+                    active_constraints.active_symbolic(),
+                    tau=self.config.min_valid_tau,
+                    exclude_ids=excl_ids,
                 )
             elif self.config.relaxation_mode == "static_macs":
                 relax_result = self.static_relaxer.relax(
                     active_constraints.active_symbolic(),
                     tau=self.config.min_valid_tau,
+                    exclude_ids=excl_ids,
                 )
             elif self.config.relaxation_mode == "pure_llm":
                 t_lr = time.perf_counter()
@@ -663,8 +812,8 @@ class ARGOSNSPipeline:
 
         stage_ms["relaxation"] = (time.perf_counter() - t_rel) * 1000.0
 
-        # Graceful fallback ONLY when verifier_mode is not enforcing provable core infeasibility
-        if not verified_ids and (relax_result is None or relax_result.status != "infeasible_core"):
+        # Graceful fallback ONLY when verifier/relaxer is NOT enforcing deterministic hard constraints (Theorem 2)
+        if not verified_ids and not self._is_hard_guarded(ver_report, relax_result):
             verified_ids = list(candidate_ids)
 
         # ------------------------------------------------------------------
@@ -752,6 +901,8 @@ class ARGOSNSPipeline:
                 exemplars=(ret_out.exemplars if self.config.enable_signal_rerank else ()),
             )
             final_ids = rr_out.ranked_ids
+        if allowed_hard is not None:
+            final_ids = [mid for mid in final_ids if mid in allowed_hard][:k_out]
         stage_ms["reranking"] = (time.perf_counter() - t_rr) * 1000.0
 
         total_ms = (time.perf_counter() - t_start) * 1000.0
@@ -809,17 +960,23 @@ class ARGOSNSPipeline:
         # ------------------------------------------------------------------
         # Stage 1: Batched Profiler
         # ------------------------------------------------------------------
-        profiles: List[Optional[ProfileOutput]] = [it.get("precomputed_profile") for it in items]
-        missing_idx = [i for i, p in enumerate(profiles) if p is None]
-        if missing_idx:
-            t0 = time.perf_counter()
-            convs = [str(items[i]["conversation"]) for i in missing_idx]
-            batched_profs, batched_u = self.llm.profile_conversation_batch(convs, avail_genres)
-            per_ms = (time.perf_counter() - t0) * 1000.0 / len(missing_idx)
-            for idx, prof, u in zip(missing_idx, batched_profs, batched_u):
-                profiles[idx] = prof
-                stage_ms_list[idx]["profiler"] = per_ms
-                _acc_usage(per_usage[idx], u)
+        if self.config.skip_llm_profiler:
+            profiles: List[Optional[ProfileOutput]] = [
+                ProfileOutput(user_preferences=str(it["conversation"])[-300:], semantic_queries=[])
+                for it in items
+            ]
+        else:
+            profiles = [it.get("precomputed_profile") for it in items]
+            missing_idx = [i for i, p in enumerate(profiles) if p is None]
+            if missing_idx:
+                t0 = time.perf_counter()
+                convs = [str(items[i]["conversation"]) for i in missing_idx]
+                batched_profs, batched_u = self.llm.profile_conversation_batch(convs, avail_genres)
+                per_ms = (time.perf_counter() - t0) * 1000.0 / len(missing_idx)
+                for idx, prof, u in zip(missing_idx, batched_profs, batched_u):
+                    profiles[idx] = prof
+                    stage_ms_list[idx]["profiler"] = per_ms
+                    _acc_usage(per_usage[idx], u)
         for i in range(n):
             stage_ms_list[i].setdefault("profiler", 0.0)
 
@@ -861,23 +1018,14 @@ class ARGOSNSPipeline:
                         liked_movies.append(cleaned)
 
             seen_ids: Set[str] = set(disliked_ids)
-            last_line = conv_str.splitlines()[-1] if conv_str.splitlines() else ""
-            asking_about_seen = bool(
-                re.search(
-                    r"(?:how did you like|did you like|thought of|besides|first of|interesting|loved|liked|favorite|seen|watch(?:ed|ing)?)\b.*[\[@]suggested_movie"
-                    r"|[\[@]suggested_movie.*\b(?:interesting|good|great|before|yet|already)",
-                    last_line,
-                    re.I,
-                )
-            )
-            if explicit_cs is None and not asking_about_seen:
+            if explicit_cs is None:
                 watched_refs = list(it.get("explicit_liked_movies") or ()) + inline_year_movies
                 for lm in watched_refs:
                     seen_ids.update(self.kg.resolve_title(lm)[:1])
             seen_ids_list.append(seen_ids)
 
             ret_out = self.retriever.retrieve(
-                semantic_queries=prof.semantic_queries or [prof.user_preferences],
+                semantic_queries=prof.semantic_queries or ([prof.user_preferences] if self.config.enable_semantic else []),
                 constraints=active_cs,
                 liked_movies=liked_movies,
                 llm_weights=prof.llm_weights,
@@ -885,6 +1033,7 @@ class ARGOSNSPipeline:
                 seen_ids=list(seen_ids),
                 dialog_text=conv_str,
                 use_multi_query=self.config.use_multi_query,
+                enable_semantic=self.config.enable_semantic,
                 enable_collab=self.config.enable_collab,
                 enable_dialogue_knn=self.config.enable_dialogue_knn,
                 enable_sb_projector=self.config.enable_sb_projector,
@@ -1035,11 +1184,27 @@ class ARGOSNSPipeline:
                     relax_triggered[i] = True
                     if self.config.relaxation_mode == "exact_bnb":
                         relax_results[i] = self.exact_relaxer.relax(
-                            active_cs_list[i].active_symbolic(), tau=self.config.min_valid_tau
+                            active_cs_list[i].active_symbolic(),
+                            tau=self.config.min_valid_tau,
+                            exclude_ids=excl_ids_list[i],
+                        )
+                    elif self.config.relaxation_mode == "greedy_lattice":
+                        relax_results[i] = self.greedy_relaxer.relax(
+                            active_cs_list[i].active_symbolic(),
+                            tau=self.config.min_valid_tau,
+                            exclude_ids=excl_ids_list[i],
+                        )
+                    elif self.config.relaxation_mode == "fastdiag_lattice":
+                        relax_results[i] = self.fastdiag_relaxer.relax(
+                            active_cs_list[i].active_symbolic(),
+                            tau=self.config.min_valid_tau,
+                            exclude_ids=excl_ids_list[i],
                         )
                     elif self.config.relaxation_mode == "static_macs":
                         relax_results[i] = self.static_relaxer.relax(
-                            active_cs_list[i].active_symbolic(), tau=self.config.min_valid_tau
+                            active_cs_list[i].active_symbolic(),
+                            tau=self.config.min_valid_tau,
+                            exclude_ids=excl_ids_list[i],
                         )
                 stage_ms_list[i]["relaxation"] = (time.perf_counter() - t_rel) * 1000.0
 
@@ -1077,7 +1242,7 @@ class ARGOSNSPipeline:
 
                     verified_ids_list[i] = sorted(allowed, key=_rk, reverse=True)[: self.config.pool_size]
 
-            if not verified_ids_list[i] and (rr is None or rr.status != "infeasible_core"):
+            if not verified_ids_list[i] and not self._is_hard_guarded(ver_reports[i], rr):
                 verified_ids_list[i] = list(cand_ids_list[i])
 
         # ------------------------------------------------------------------
@@ -1202,12 +1367,18 @@ class ARGOSNSPipeline:
                     s2_ms_list[idx] = per_s2_ms
 
         results: List[PipelineRunResult] = []
+        allowed_hard_final = [
+            self._compute_allowed_hard_set(ver_reports[i], relax_results[i], active_cs_list[i], excl_ids_list[i])
+            for i in range(n)
+        ]
         for i in range(n):
             stage_ms_list[i]["reranking"] = s1_ms_list[i] + s2_ms_list[i]
             total_ms = sum(stage_ms_list[i].values())
             prof = profiles[i]
             assert prof is not None
             f_ids = final_ids_list[i]
+            if allowed_hard_final[i] is not None:
+                f_ids = [mid for mid in f_ids if mid in allowed_hard_final[i]][: k_outs[i]]
             results.append(
                 PipelineRunResult(
                     config_name=self.config.name,

@@ -386,9 +386,10 @@ class KnowledgeGraphEngine:
         seed_entity: str,
         entity_role: str = "director",
     ) -> FrozenSet[str]:
-        """2-hop KG traversal:
+        """2-hop KG traversal (reflexive / monotonic closure):
         e.g., (:Director {name})-[:DIRECTED]->(:Film)<-[:ACTED_IN]-(:Actor)-[:ACTED_IN]->(:Film2)
-        Returns all films featuring actors who collaborated with the seed director (or vice versa).
+        Unions seed_films so that M_G(entity) subseteq M_G(HOP2_COLLAB(entity)) holds
+        unconditionally even for films missing actor/director metadata (Definition 1(3)).
         """
         seed_key = normalize_text(seed_entity)
         if entity_role == "director":
@@ -396,7 +397,7 @@ class KnowledgeGraphEngine:
             collab_actors: Set[str] = set()
             for mid in seed_films:
                 collab_actors.update(self.movies[mid].actors)
-            out: Set[str] = set()
+            out: Set[str] = set(seed_films)
             for actor in collab_actors:
                 out.update(self.by_actor.get(actor, ()))
             return frozenset(out)
@@ -409,7 +410,7 @@ class KnowledgeGraphEngine:
                 collab_directors.update(self.movies[mid].directors)
                 collab_actors.update(self.movies[mid].actors)
             collab_actors.discard(seed_key)
-            out = set()
+            out = set(seed_films)
             for d in collab_directors:
                 out.update(self.by_director.get(d, ()))
             for a in collab_actors:

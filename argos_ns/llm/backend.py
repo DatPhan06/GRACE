@@ -74,8 +74,9 @@ class ProfileOutput:
     disliked_movies: List[str] = field(default_factory=list)
     semantic_queries: List[str] = field(default_factory=list)
     constraints: ConstraintSet = field(default_factory=ConstraintSet)
+    lifted_exclusions: List[Tuple[SymbolicField, str]] = field(default_factory=list)
     llm_weights: Dict[str, float] = field(
-        default_factory=lambda: {"w_sem": 0.40, "w_con": 0.30, "w_col": 0.30}
+        default_factory=lambda: {"w_sem": 0.25, "w_con": 0.25, "w_col": 0.25, "w_par": 0.25}
     )
     parametric_candidates: List[str] = field(default_factory=list)
 
@@ -354,15 +355,28 @@ class LocalLLMBackend:
         sym_c = _safe_parse_symbolic_list(data.get("symbolic_constraints", []))
         sem_c = _safe_parse_semantic_list(data.get("semantic_constraints", []))
 
+        lifted: List[Tuple[SymbolicField, str]] = []
+        raw_lifted = data.get("lifted_exclusions", [])
+        if isinstance(raw_lifted, list):
+            for item in raw_lifted:
+                try:
+                    if isinstance(item, dict) and item.get("field") and item.get("value"):
+                        lifted.append((SymbolicField(str(item["field"]).lower()), str(item["value"]).strip()))
+                    elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                        lifted.append((SymbolicField(str(item[0]).lower()), str(item[1]).strip()))
+                except Exception:
+                    continue
+
         raw_w = data.get("llm_weights", {})
         if isinstance(raw_w, dict):
             llm_w = {
-                "w_sem": float(raw_w.get("w_sem", 0.40)),
-                "w_con": float(raw_w.get("w_con", 0.30)),
-                "w_col": float(raw_w.get("w_col", 0.30)),
+                "w_sem": float(raw_w.get("w_sem", 0.25)),
+                "w_con": float(raw_w.get("w_con", 0.25)),
+                "w_col": float(raw_w.get("w_col", 0.25)),
+                "w_par": float(raw_w.get("w_par", 0.25)),
             }
         else:
-            llm_w = {"w_sem": 0.40, "w_con": 0.30, "w_col": 0.30}
+            llm_w = {"w_sem": 0.25, "w_con": 0.25, "w_col": 0.25, "w_par": 0.25}
 
         par_cands = [str(x).strip() for x in data.get("parametric_candidates", []) if str(x).strip()]
 
@@ -372,6 +386,7 @@ class LocalLLMBackend:
             disliked_movies=disliked,
             semantic_queries=sem_q[:3],
             constraints=ConstraintSet(symbolic=sym_c, semantic=sem_c),
+            lifted_exclusions=lifted,
             llm_weights=llm_w,
             parametric_candidates=par_cands[:40],
         )
@@ -765,11 +780,20 @@ class RuleBasedFallbackBackend:
         if pos_genres:
             queries.append(f"{' '.join(pos_genres)} movie")
 
+        # Detect lifted genre exclusions in rule fallback ("actually X is fine/okay")
+        lifted_rule: List[Tuple[SymbolicField, str]] = []
+        for g in self._genres:
+            if len(g) < 3:
+                continue
+            if re.search(rf"\b{re.escape(g)}\s+(?:is\s+)?(?:totally\s+)?(?:fine|okay|ok|welcome|good)\b", text_low):
+                lifted_rule.append((SymbolicField.GENRE, g))
+
         return ProfileOutput(
             user_preferences=summary,
             liked_movies=liked[:5],
             semantic_queries=queries,
             constraints=ConstraintSet(symbolic=sym),
+            lifted_exclusions=lifted_rule,
         )
 
     def rerank_shortlist(
